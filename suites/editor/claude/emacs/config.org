@@ -27,8 +27,10 @@ agent-shell itself stays available through =M-x agent-shell=.
 (declare-function claude-code-ide-emacs-tools-setup "claude-code-ide-emacs-tools")
 (declare-function claude-code-ide--display-buffer-in-side-window "claude-code-ide")
 (declare-function claude-code-ide--get-working-directory "claude-code-ide")
-(declare-function claude-code-ide-mcp--mru-session "claude-code-ide-mcp")
 (declare-function claude-code-ide-mcp-session-buffer "claude-code-ide-mcp")
+(declare-function claude-code-ide-mcp-session-project-dir "claude-code-ide-mcp")
+(declare-function claude-code-ide-mcp-session-last-used "claude-code-ide-mcp")
+(declare-function magit-status-setup-buffer "magit-status")
 #+end_src
 
 * claude-code-ide
@@ -89,6 +91,9 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
 
 (defvar-local azos/claude/--status 'ready
   "This session's state: `busy', `blocked' or `ready'.")
+
+(defvar-local azos/claude/--worktree nil
+  "The worktree this session was started in, or nil.")
 
 (defconst azos/claude/--hook-events
   '(SessionStart UserPromptSubmit PreToolUse PostToolUse
@@ -167,12 +172,19 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
     (setq buffer-display-table table)))
 
 (defun azos/claude/--create-session (orig buffer-name working-dir port &rest args)
-  "Start the session with the state hooks and track its buffer."
+  "Start the session with the state hooks and track its buffer.
+A session in a worktree (see Worktrees below) is named after it."
   (let* ((vterm-mode-hook (remq 'with-editor-export-editor
                                 (bound-and-true-p vterm-mode-hook)))
+         (worktree (azos/claude/--worktree-p working-dir))
          (claude-code-ide-cli-extra-flags
           (string-trim (concat claude-code-ide-cli-extra-flags " --settings "
-                               (shell-quote-argument (azos/claude/--settings-file)))))
+                               (shell-quote-argument (azos/claude/--settings-file))
+                               (when worktree
+                                 (concat " --name "
+                                         (shell-quote-argument
+                                          (file-name-nondirectory
+                                           (directory-file-name working-dir))))))))
          (result (apply orig buffer-name working-dir port args))
          (key (number-to-string port)))
     (unless (and azos/claude/--watch (file-notify-valid-p azos/claude/--watch))
@@ -183,7 +195,10 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
     (with-current-buffer (car result)
       (azos/claude/--fix-glyphs)
       (add-hook 'window-size-change-functions #'azos/claude/--on-resize nil t)
-      (add-hook 'kill-buffer-hook (lambda () (azos/claude/--forget key)) nil t))
+      (add-hook 'kill-buffer-hook (lambda () (azos/claude/--forget key)) nil t)
+      (when worktree
+        (setq azos/claude/--worktree (file-name-as-directory working-dir))
+        (add-hook 'kill-buffer-hook #'azos/claude/--on-kill-worktree-session nil t)))
     result))
 
 (with-eval-after-load 'claude-code-ide
@@ -238,41 +253,225 @@ BUFFER defaults to the current session buffer, else the first session."
 (define-key azos/llm-keymap (kbd "r") #'azos/claude/redraw)
 #+end_src
 
+* Worktrees
+
+A new session in a git repository starts in a worktree of its own, so
+several agents can work on one repository at once without touching each
+other's files or the main checkout. The worktree is
+=<main checkout>/.claude/worktrees/<name>=, where Claude Code's own
+=--worktree= puts them (the Nix module adds =.claude/worktrees/= to the
+global git excludes), on a new branch =claude/<name>= taken from the
+default branch: =origin='s =HEAD=, as the local branch of that name when
+there is one, else =main= or =master=. The session is started with
+=--name <name>=, which is what other sessions address it by.
+
+Emacs creates the worktree and starts claude-code-ide in it, rather than
+passing =--worktree= to the CLI: claude-code-ide points its Emacs tools
+(xref, diagnostics, ediff) at the folder it starts in, and those would
+otherwise answer for the main checkout while Claude edits the worktree.
+
+Submodules are not checked out in a new worktree, and neither are
+untracked files such as local config.
+
+When a worktree's last session is killed, the worktree and its branch are
+removed if nothing in it is uncommitted and the branch is merged into the
+default branch. Otherwise there is a choice: keep it, discard it (worktree
+and branch), or open it in magit.
+
+#+begin_src emacs-lisp
+(defvar azos/claude/worktree-dir ".claude/worktrees"
+  "Where session worktrees go, relative to the repository's main checkout.")
+
+(defvar azos/claude/worktree-branch-prefix "claude/"
+  "Prefix of the branch made for each session worktree.")
+
+(defun azos/claude/--git (dir &rest args)
+  "Run git with ARGS in DIR; its trimmed output if it succeeds, else nil."
+  (with-temp-buffer
+    (let ((default-directory dir))
+      (when (zerop (apply #'process-file "git" nil t nil args))
+        (string-trim (buffer-string))))))
+
+(defun azos/claude/--worktree-p (dir)
+  "Non-nil when DIR is (inside) a session worktree."
+  (string-match-p (concat "/" (regexp-quote azos/claude/worktree-dir) "/[^/]+")
+                  (expand-file-name dir)))
+
+(defun azos/claude/--main-root (dir)
+  "The main checkout when DIR is in a session worktree, else DIR.
+A directory name either way."
+  (let ((dir (file-name-as-directory (expand-file-name dir))))
+    (if (string-match (concat "\\`\\(.*/\\)" (regexp-quote azos/claude/worktree-dir)
+                              "/[^/]+/")
+                      dir)
+        (match-string 1 dir)
+      dir)))
+
+(defun azos/claude/--repo-root (dir)
+  "The main checkout of the git repository DIR is in, or nil."
+  (when-let* ((list (azos/claude/--git dir "worktree" "list" "--porcelain"))
+              ((string-match "\\`worktree \\(.*\\)$" list)))
+    (file-name-as-directory (match-string 1 list))))
+
+(defun azos/claude/--default-branch (root)
+  "The branch new worktrees in ROOT start from."
+  (let ((has (lambda (branch)
+               (azos/claude/--git root "rev-parse" "--verify" "--quiet"
+                                  (concat "refs/heads/" branch)))))
+    (or (when-let* ((remote (azos/claude/--git root "symbolic-ref" "--short"
+                                               "refs/remotes/origin/HEAD")))
+          (let ((local (string-remove-prefix "origin/" remote)))
+            (if (funcall has local) local remote)))
+        (seq-find has '("main" "master"))
+        "HEAD")))
+
+(defun azos/claude/--read-name (root)
+  "Read a name for a new worktree in ROOT: free as a folder and a branch."
+  (let* ((dir (expand-file-name azos/claude/worktree-dir root))
+         (free (lambda (name)
+                 (not (or (file-exists-p (expand-file-name name dir))
+                          (azos/claude/--git root "rev-parse" "--verify" "--quiet"
+                                             (concat "refs/heads/"
+                                                     azos/claude/worktree-branch-prefix
+                                                     name))))))
+         (default (seq-find free (mapcar (lambda (n) (format "agent-%d" n))
+                                         (number-sequence 1 1000))))
+         name)
+    (while (not name)
+      (let ((input (replace-regexp-in-string
+                    "\\`-+\\|-+\\'" ""
+                    (replace-regexp-in-string
+                     "[^[:alnum:]._-]+" "-"
+                     (downcase (read-string (format-prompt "Agent name" default)
+                                            nil nil default))))))
+        (cond ((string-empty-p input))
+              ((funcall free input) (setq name input))
+              (t (message "%s is taken" input) (sit-for 1)))))
+    name))
+
+(defun azos/claude/--add-worktree (root name)
+  "Make worktree NAME in ROOT on a new branch; return its directory."
+  (let ((dir (file-name-as-directory
+              (expand-file-name name (expand-file-name azos/claude/worktree-dir root))))
+        (base (azos/claude/--default-branch root)))
+    (with-temp-buffer
+      (let ((default-directory root))
+        (unless (zerop (process-file "git" nil t nil "worktree" "add" "-b"
+                                     (concat azos/claude/worktree-branch-prefix name)
+                                     dir base))
+          (user-error "git worktree add failed: %s" (string-trim (buffer-string))))))
+    dir))
+
+(defun azos/claude/--finish-worktree (dir)
+  "Remove worktree DIR and its branch if they hold nothing, else ask."
+  (when-let* (((file-directory-p dir))
+              (root (azos/claude/--main-root dir))
+              (branch (azos/claude/--git dir "branch" "--show-current")))
+    (let ((remove (lambda (force)
+                    (apply #'azos/claude/--git root "worktree" "remove" dir
+                           (and force '("--force")))
+                    (azos/claude/--git root "branch" (if force "-D" "-d") branch)
+                    (message "Removed worktree %s" dir))))
+      (if (and (equal (azos/claude/--git dir "status" "--porcelain") "")
+               (azos/claude/--git root "merge-base" "--is-ancestor" branch
+                                  (azos/claude/--default-branch root)))
+          (funcall remove nil)
+        (pcase (car (read-multiple-choice
+                     (format "Worktree %s has unmerged work" branch)
+                     '((?k "keep" "Keep the worktree and branch")
+                       (?d "discard" "Delete the worktree and branch")
+                       (?m "magit" "Keep them, and open the worktree in magit"))))
+          (?d (when (yes-or-no-p (format "Discard %s and everything in it? " branch))
+                (funcall remove t)))
+          (?m (magit-status-setup-buffer dir)))))))
+
+(defun azos/claude/--on-kill-worktree-session ()
+  "Finish this session's worktree, unless another session still uses it."
+  (let ((dir azos/claude/--worktree)
+        (buffer (current-buffer)))
+    (unless (or noninteractive
+                (seq-some (lambda (other)
+                            (and (not (eq other buffer))
+                                 (equal (buffer-local-value 'azos/claude/--worktree other)
+                                        dir)))
+                          (azos/claude/buffers)))
+      ;; Not from inside `kill-buffer': it may be asking questions.
+      (run-at-time 0 nil #'azos/claude/--finish-worktree dir))))
+#+end_src
+
 * Tabs and switching
 
 Like agent-shell sessions, a Claude Code session lives in its project's tab
-(=azos/agent-shell/tab-name=: the project's name, or =agents=). Inside the
-tab, claude-code-ide manages its own side window, which its ediff and
-toggle handling expect, unless =azos.claude.ide.sideWindow= is off; then
-sessions show in ordinary windows.
+(=azos/agent-shell/tab-name=: the project's name, or =agents=); sessions
+in worktrees go in their repository's tab. Inside the tab, claude-code-ide
+manages its own side window, which its ediff and toggle handling expect,
+unless =azos.claude.ide.sideWindow= is off; then sessions show in ordinary
+windows.
+
+=M-o a s= jumps to the most recent session of this repository, its
+worktrees included, or starts one in a new worktree. =C-u M-o a s= always
+starts a new one in a new worktree, and =C-u C-u M-o a s= in this checkout
+instead. Outside a git repository there is no worktree.
 
 #+begin_src emacs-lisp
+(defvar claude-code-ide-mcp--sessions)
+
+(defun azos/claude/tab-name (dir)
+  "The tab for sessions in DIR; for a worktree, its repository's."
+  (with-temp-buffer
+    (setq default-directory (azos/claude/--main-root dir))
+    (azos/agent-shell/tab-name (current-buffer))))
+
 (defun azos/claude/display (buffer)
   "Go to BUFFER's project tab and select its Claude Code window."
   (require 'claude-code-ide)
   (require 'agent-shell)
   (azos/tab-bar/open-singleton-tab
-   (azos/agent-shell/tab-name buffer)
+   (azos/claude/tab-name (buffer-local-value 'default-directory buffer))
    (lambda ()
      (select-window (or (get-buffer-window buffer 0)
                         (claude-code-ide--display-buffer-in-side-window buffer))))))
 
-(defun azos/claude/start (&optional new)
-  "Jump to this project's most recent Claude Code session, or start one.
-With a prefix argument NEW, always start a new session."
+(defun azos/claude/--mru-session (dir)
+  "The most recently used session of DIR's repository, worktrees included."
+  (let ((root (azos/claude/--main-root dir))
+        best)
+    (maphash (lambda (_id session)
+               (when (and (equal (azos/claude/--main-root
+                                  (claude-code-ide-mcp-session-project-dir session))
+                                 root)
+                          (or (null best)
+                              (> (or (claude-code-ide-mcp-session-last-used session) 0)
+                                 (or (claude-code-ide-mcp-session-last-used best) 0))))
+                 (setq best session)))
+             claude-code-ide-mcp--sessions)
+    best))
+
+(defun azos/claude/--start-in (dir)
+  "Start a Claude Code session in DIR, in its tab."
+  (azos/tab-bar/open-singleton-tab
+   (azos/claude/tab-name dir)
+   (lambda ()
+     ;; Or claude-code-ide would ask for an instance name.
+     (let ((default-directory dir)
+           (current-prefix-arg nil))
+       (claude-code-ide)))))
+
+(defun azos/claude/start (&optional arg)
+  "Jump to this repository's most recent Claude Code session, or start one.
+A new session gets a worktree of its own. With one prefix argument ARG,
+always start a new session; with two, start it in this checkout."
   (interactive "P")
   (require 'claude-code-ide)
   (require 'agent-shell)
   (let* ((dir (claude-code-ide--get-working-directory))
-         (session (and (not new) (claude-code-ide-mcp--mru-session dir)))
-         (buffer (and session (claude-code-ide-mcp-session-buffer session))))
-    (if (buffer-live-p buffer)
-        (azos/claude/display buffer)
-      (azos/tab-bar/open-singleton-tab
-       (azos/agent-shell/tab-name (current-buffer))
-       (lambda ()
-         (let ((default-directory dir))
-           (claude-code-ide)))))))
+         (session (and (not arg) (azos/claude/--mru-session dir)))
+         (buffer (and session (claude-code-ide-mcp-session-buffer session)))
+         (root (and (not (equal arg '(16))) (azos/claude/--repo-root dir))))
+    (cond ((buffer-live-p buffer) (azos/claude/display buffer))
+          (root (azos/claude/--start-in
+                 (azos/claude/--add-worktree root (azos/claude/--read-name root))))
+          (t (azos/claude/--start-in dir)))))
 
 (defun azos/claude/switch-session ()
   "Pick a Claude Code session and jump to it."

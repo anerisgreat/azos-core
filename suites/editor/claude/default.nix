@@ -46,6 +46,18 @@
           existed when it started.
         '';
       };
+      teams.enable = lib.mkOption {
+        default = cfg.enable;
+        defaultText = lib.literalExpression "config.azos.claude.enable";
+        type = lib.types.bool;
+        description = ''
+          Claude Code's experimental agent teams: a session can start named
+          teammates that message each other and share a task list. They run
+          in-process, in the lead's own terminal (its agent panel), not in
+          tmux panes. Sets CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS ("0" when
+          off) and teammateMode in ~/.claude/settings.json.
+        '';
+      };
       ide.enable = lib.mkOption {
         default = cfg.enable;
         defaultText = lib.literalExpression "config.azos.claude.enable";
@@ -53,7 +65,8 @@
         description = ''
           claude-code-ide in Emacs: M-o a s/S/i open, switch between and
           drive Claude Code sessions, whose states show as squares in the tab
-          bar (replacing agent-shell's there).
+          bar (replacing agent-shell's there). New sessions in a git
+          repository each get a worktree of their own.
         '';
       };
     };
@@ -84,6 +97,19 @@
           tmp=$(mktemp)
           ${pkgs.jq}/bin/jq '.voice.enabled = true | .voice.mode = "tap" | .voiceEnabled = true' \
             "$SETTINGS_JSON" > "$tmp" && mv "$tmp" "$SETTINGS_JSON"
+        '';
+      })
+
+      (lib.mkIf cfg.enable {
+        home.activation.claudeTeams = lib.hm.dag.entryAfter ["writeBoundary"] ''
+          SETTINGS_JSON="$HOME/.claude/settings.json"
+          [ -f "$SETTINGS_JSON" ] || echo '{}' > "$SETTINGS_JSON"
+          tmp=$(mktemp)
+          ${pkgs.jq}/bin/jq ${
+            if cfg.teams.enable
+            then "'.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = \"1\" | .teammateMode = \"in-process\"'"
+            else "'.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = \"0\"'"
+          } "$SETTINGS_JSON" > "$tmp" && mv "$tmp" "$SETTINGS_JSON"
         '';
       })
 
@@ -119,6 +145,8 @@
       (lib.mkIf (cfg.ide.enable && config.azos.emacs.enable) {
         # The CLI status line set up in emacs/config.org uses jq.
         home.packages = [pkgs.jq];
+        # Where M-o a s puts each new session's worktree.
+        programs.git.ignores = [".claude/worktrees/"];
         azos.emacs.pkgs = [pkgs.azos-emacs-claude];
         azos.emacs.enabledSuites = ["azos-emacs-claude"];
       })
