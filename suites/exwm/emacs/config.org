@@ -96,8 +96,7 @@ with =wrong-type-argument= instead of recovering gracefully.
 
 (defun azos/exwm/chromium-p ()
   "Return non-nil if the current EXWM buffer belongs to Chromium.
-Chromium uses its class name when in normal mode but sets the instance
-name to the URL when launched in --app mode, so we check both."
+Check both the instance and class names, since either may carry it."
   (or (string-prefix-p "chromium" (or exwm-instance-name ""))
       (string-prefix-p "chromium" (downcase (or exwm-class-name "")))))
 
@@ -181,7 +180,7 @@ Set from Nix (azos.exwm.lockCommand) via ~/.emacs.d/extra/azos-exwm-host.el.")
 
 (defun azos/exwm/start-chromium ()
   (interactive)
-  (start-process "chromium" nil "chromium" "--app=https://www.google.com"))
+  (start-process "chromium" nil "chromium" "--new-window" "https://www.google.com"))
 
 (add-hook 'azos/exwm/load-hook (lambda () (progn
     (define-key azos/global-minor-mode/open-keymap
