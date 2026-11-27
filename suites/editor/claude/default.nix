@@ -65,8 +65,8 @@
         description = ''
           claude-code-ide in Emacs: M-o a s/S/i open, switch between and
           drive Claude Code sessions, whose states show as squares in the tab
-          bar (replacing agent-shell's there). New sessions in a git
-          repository each get a worktree of their own.
+          bar (replacing agent-shell's there). C-u M-o a s starts a new
+          session in a worktree of its own.
         '';
       };
     };
@@ -145,7 +145,7 @@
       (lib.mkIf (cfg.ide.enable && config.azos.emacs.enable) {
         # The CLI status line set up in emacs/config.org uses jq.
         home.packages = [pkgs.jq];
-        # Where M-o a s puts each new session's worktree.
+        # Where C-u M-o a s and workplate dispatch put session worktrees.
         programs.git.ignores = [".claude/worktrees/"];
         azos.emacs.pkgs = [pkgs.azos-emacs-claude];
         azos.emacs.enabledSuites = ["azos-emacs-claude"];

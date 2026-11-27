@@ -271,9 +271,11 @@ BUFFER defaults to the current session buffer, else the first session."
 
 * Worktrees
 
-A new session in a git repository starts in a worktree of its own, so
-several agents can work on one repository at once without touching each
-other's files or the main checkout. The worktree is
+A session started with =C-u M-o a s=, or dispatched from the workplate,
+gets a worktree of its own, so several agents can work on one repository
+at once without touching each other's files or the main checkout. A plain
+=M-o a s= session stays in the main checkout: that one usually dispatches
+tasks to the others. The worktree is
 =<main checkout>/.claude/worktrees/<name>=, where Claude Code's own
 =--worktree= puts them (the Nix module adds =.claude/worktrees/= to the
 global git excludes), on a new branch =claude/<name>= taken from the
@@ -451,9 +453,9 @@ unless =azos.claude.ide.sideWindow= is off; then sessions show in ordinary
 windows.
 
 =M-o a s= jumps to the most recent session of this repository, its
-worktrees included, or starts one in a new worktree. =C-u M-o a s= always
-starts a new one in a new worktree, and =C-u C-u M-o a s= in this checkout
-instead. Outside a git repository there is no worktree.
+worktrees included, or starts one in this checkout. =C-u M-o a s= always
+starts a new one in a new worktree, and =C-u C-u M-o a s= always starts a
+new one in this checkout. Outside a git repository there is no worktree.
 
 #+begin_src emacs-lisp
 (defvar claude-code-ide-mcp--sessions)
@@ -501,15 +503,16 @@ instead. Outside a git repository there is no worktree.
 
 (defun azos/claude/start (&optional arg)
   "Jump to this repository's most recent Claude Code session, or start one.
-A new session gets a worktree of its own. With one prefix argument ARG,
-always start a new session; with two, start it in this checkout."
+A new session starts in this checkout. With one prefix argument ARG,
+always start a new session, in a worktree of its own; with two, always
+start a new session in this checkout."
   (interactive "P")
   (require 'claude-code-ide)
   (require 'agent-shell)
   (let* ((dir (claude-code-ide--get-working-directory))
          (session (and (not arg) (azos/claude/--mru-session dir)))
          (buffer (and session (claude-code-ide-mcp-session-buffer session)))
-         (root (and (not (equal arg '(16))) (azos/claude/--repo-root dir))))
+         (root (and (equal arg '(4)) (azos/claude/--repo-root dir))))
     (cond ((buffer-live-p buffer) (azos/claude/display buffer))
           (root (azos/claude/--start-in
                  (azos/claude/--add-worktree root (azos/claude/--read-name root))))
