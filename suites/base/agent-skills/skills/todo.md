@@ -11,6 +11,14 @@ mentions their phone/reminders/DAV lists.
 - Subnode tags: `["project", "todo"]`
 - TODOs are top-level headings: `* TODO <description>`
 - Completed items: `* DONE <description>`
+- A TODO that continues work already on a git branch ("continue the X feature", "address the review on Y") notes the branch, so whoever picks it up — the user, or an agent dispatched from the workplate — carries on there instead of starting over:
+  ```
+  * TODO <description>
+  :PROPERTIES:
+  :BRANCH: <branch>
+  :END:
+  ```
+  When adding such a TODO, find the branch (`git branch -a`, matching the feature or its issue key) and confirm it with the user rather than guessing; if there's none yet, leave the property out.
 - When creating the subnode, also add a link to it in the root project node's `** Subnodes` section (if the root node exists)
 
 ## Resolving the todos subnode
@@ -23,13 +31,13 @@ whose `title` is an exact match). The result already carries `{id, title, file, 
 ## Steps
 
 ### Add a TODO
-1. Get project name: basename of the current working directory
+1. Get project name: basename of the current working directory, or in a linked git worktree of the main checkout (first `git worktree list` entry), so `proj/.claude/worktrees/fix-x` is `proj`
 2. Resolve the todos subnode (see above)
 3. If no subnode exists: create one via `mcp__org-roam__create_node` (title = `<project>/todos`, tags = `["project", "todo"]`); then resolve the root project knowledge node and `Edit` its `** Subnodes` section to link the new subnode
 4. `Edit` the file to append `* TODO <description>`
 
 ### List TODOs
-1. Get project name from the current working directory basename
+1. Get project name as in "Add a TODO"
 2. Resolve the todos subnode (see above) and `Read` it, unless already read earlier this session
 3. Display all headings prefixed with `* TODO`
 

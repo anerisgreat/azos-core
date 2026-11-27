@@ -30,6 +30,7 @@ This skill does not own task tracking — that's `todo` (per-project, in `<proje
   - no tag — the user does it (reviews, conversations, decisions, anything outside a repository)
 
   Optional notes for the agent go in the item's body, under the property drawer. Dispatching adds a `:DISPATCHED: <worktree>` property; keep it when carrying an item over.
+- An item that continues work already on a git branch has `:BRANCH: <branch>` in its property drawer — any item, tagged or not, so "continue the X feature" says where X lives. Copy it from the source TODO when that has one (see the `todo` skill). A dispatched agent then continues that branch instead of starting a new one.
 - The node links to each referenced project's `<project>/todos` node once (via `mcp__org-roam__add_link`), not per task
 
 ## Resolving a node's file
@@ -48,6 +49,7 @@ path for, and you need `Read` before any `Edit` regardless. If no exact-title ma
 3. Talk it through with the user conversationally: carry over any unfinished `** TODO` items under today's existing heading if replanning, surface newly-relevant items from each project's todo list, and gauge roughly how much is realistic for today. Keep it to a handful of items with loose effort tags — this is a realistic plate, not a packed schedule.
 4. Agree on today's list with the user, each tagged with a loose effort estimate.
 5. Propose how each item gets done: `:agent:`, `:team:` or by the user (see Convention), and the repository for each agent or team item. Find the repository from the project's org-roam node, or ask; don't guess. Look for overlap: items that would change the same part of the same repository conflict when merged, so propose folding them into one `:team:` item, or dispatching one now and the other after it's merged. The user has the final say; agree on the split along with the list.
+   For each agent or team item without a `:BRANCH:`, check whether the work already has one: `git -C <repo> branch -a`, matching the item's issue key if it has one, or its feature's words, and the wording itself ("continue", "finish", "address the review"). If one turns up, ask whether to continue it, and record `:BRANCH:` if so — on the source TODO too, so it's there next time. A branch checked out in the main checkout can't be dispatched to (the item is skipped); say so, so the user can switch that checkout off it first.
 6. `Edit` the `workplate` file: replace the `* Today (...)` heading and its `**` items wholesale with the new date and list (don't append onto a stale day).
 7. For each referenced project not already linked from the node, add a link to its `<project>/todos` node via `mcp__org-roam__add_link`.
 8. If any items are tagged `:agent:` or `:team:`, offer to dispatch them now (see below).
@@ -59,10 +61,10 @@ Same as "Plan today" but targets the `* This Week (...)` heading, using the Mond
 Starts a Claude Code session for each `:agent:` / `:team:` TODO under `* Today` that has a `:REPO:` and hasn't been dispatched yet, each in a worktree of its own, in auto mode, with the item and its notes as its first prompt.
 1. Check it's available: `emacsclient -e "(fboundp 'azos/claude/dispatch-workplate)"` must print `t`. If not (no Emacs, or no Claude Code in it), say so, and that the items can be started by hand.
 2. Name the items about to start and confirm with the user — they start working right away.
-3. Run `emacsclient -e '(azos/claude/dispatch-workplate "<workplate file>")'`. It prints the worktree names it started (`nil` if none), and records each in its item's `:DISPATCHED:` property, so `Read` the file again before any later `Edit`.
-4. Report what started. The user follows them in Emacs: the tab-bar squares, and `M-o a l` to list, diff and merge their branches.
+3. Run `emacsclient -e '(azos/claude/dispatch-workplate "<workplate file>")'`. It prints `(:started (<worktree> ...) :skipped ((<item> . <reason>) ...))`, and records each started one in its item's `:DISPATCHED:` property, so `Read` the file again before any later `Edit`. Skipped items are left undispatched; running it again retries them.
+4. Report what started, and what was skipped and why (most likely its `:BRANCH:` is checked out in the main checkout, or already has a session). The user follows them in Emacs: the tab-bar squares, and `M-o a l` to list, diff and merge their branches.
 
-Branches are named from the item: when its source names an issue (a tracker addendum may define a format such as `(<tracker>:<KEY>)`), `<KEY>-<slug>`; otherwise `claude/<slug>`.
+An item with `:BRANCH:` continues that branch (checked out from the remote if it's only there), and its agent is told to look at what's on it first. Otherwise a new branch is named from the item: when its source names an issue (a tracker addendum may define a format such as `(<tracker>:<KEY>)`), `<KEY>-<slug>`; otherwise `claude/<slug>`. Cleaning up a finished worktree never deletes a branch that existed before it.
 
 ### Mark a workplate item done
 1. Resolve and `Read` the `workplate` node, unless already read earlier this session.

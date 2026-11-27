@@ -13,7 +13,7 @@ The rule: if you spent time figuring something out, save it so the next session 
 ## Node structure
 
 ### Root node (always)
-- Title: basename of the current working directory (e.g. `myproject`)
+- Title: basename of the current working directory (e.g. `myproject`); in a linked git worktree, of the main checkout (first `git worktree list` entry), not the worktree
 - Tags: `["project", "knowledge"]`
 - Sections:
   - `** Architecture` — system design, key components, how things fit together

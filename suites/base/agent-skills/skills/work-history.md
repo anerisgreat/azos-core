@@ -25,7 +25,7 @@ match, the node doesn't exist yet.
 ### Log (default)
 
 1. Get today's date in `YYYY-MM-DD Ddd` format (e.g. `2026-07-20 Sun`)
-2. Get project name: basename of the current working directory
+2. Get project name: basename of the current working directory, or in a linked git worktree of the main checkout (first `git worktree list` entry)
 3. Resolve `<project>/work-history/recent` (see above)
 4. If not found:
    a. Create via `mcp__org-roam__create_node` with title `<project>/work-history/recent`, tags `["project", "work-history"]`, and initial body:
@@ -44,7 +44,7 @@ match, the node doesn't exist yet.
 
 ### Read
 
-1. Get project name: basename of the current working directory
+1. Get project name: basename of the current working directory, or in a linked git worktree of the main checkout (first `git worktree list` entry)
 2. Resolve `<project>/work-history/recent` (see above)
 3. If not found: report that no work history exists yet for this project
 4. `Read` the file, unless already read earlier this session
@@ -55,7 +55,7 @@ match, the node doesn't exist yet.
 
 Moves entries older than 30 days from the recent node into monthly archive nodes.
 
-1. Get project name: basename of the current working directory
+1. Get project name: basename of the current working directory, or in a linked git worktree of the main checkout (first `git worktree list` entry)
 2. Resolve and `Read` `<project>/work-history/recent` (see above)
 3. Partition day headings: identify entries with dates older than 30 days from today
 4. Group old entries by `YYYY/MM`

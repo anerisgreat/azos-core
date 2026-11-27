@@ -96,7 +96,8 @@
 
         Also installs a global SessionStart hook: at the start of every
         session, it looks up the org-roam node whose title exactly matches
-        the basename of the current working directory (the project-brain
+        the basename of the current working directory (in a linked git
+        worktree, of the same directory in the main checkout) (the project-brain
         root node for that project) and injects its full content into the
         model's context via hookSpecificOutput.additionalContext. This
         makes root-node knowledge available immediately without the model
@@ -159,7 +160,16 @@
       (lib.mkIf cfg.backends.claude.enable (let
         sessionStartScript = pkgs.writeShellScript "project-brain-session-start" ''
           roam_dir="${cfg.orgRoamDir}"
-          project=$(basename "$PWD")
+          # In a linked git worktree, the same place in the main checkout:
+          # .../UNO/.claude/worktrees/tun-10 is project UNO, not tun-10.
+          dir="$PWD"
+          top=$(${pkgs.git}/bin/git rev-parse --show-toplevel 2>/dev/null)
+          main=$(${pkgs.git}/bin/git worktree list --porcelain 2>/dev/null \
+            | ${pkgs.gnused}/bin/sed -n '1s/^worktree //p')
+          if [ -n "$top" ] && [ -n "$main" ] && [ "$top" != "$main" ]; then
+            dir="$main''${PWD#"$top"}"
+          fi
+          project=$(basename "$dir")
           file=$(${pkgs.gnugrep}/bin/grep -rlFx "#+title: $project" "$roam_dir" 2>/dev/null | head -n1)
           if [ -z "$file" ]; then
             echo '{}'
