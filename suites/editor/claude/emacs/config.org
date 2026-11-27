@@ -35,13 +35,16 @@ agent-shell itself stays available through =M-x agent-shell=.
 
 * claude-code-ide
 
-It is built with =trivialBuild=, which generates no autoloads.
+It is built with =trivialBuild=, which generates no autoloads. Sessions
+start with =--chrome=, so Claude can drive tabs added to Claude in Chrome's
+tab group.
 
 #+begin_src emacs-lisp
 (autoload 'claude-code-ide-menu "claude-code-ide-transient" nil t)
 (autoload 'claude-code-ide "claude-code-ide" nil t)
 
 (with-eval-after-load 'claude-code-ide
+  (setq claude-code-ide-cli-extra-flags "--chrome")
   (claude-code-ide-emacs-tools-setup))
 #+end_src
 
