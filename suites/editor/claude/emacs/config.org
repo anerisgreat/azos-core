@@ -148,7 +148,13 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
           (with-current-buffer buffer
             (setq azos/claude/--status
                   (azos/claude/--status-of data azos/claude/--status)))
+          (run-hook-with-args 'azos/claude/hook-functions buffer data)
           (force-mode-line-update t))))))
+
+(defvar azos/claude/hook-functions nil
+  "Called with a session's buffer and the JSON of each of its hook events.
+Each event's file replaces the last one, so an event closely followed by
+another can be missed.")
 
 (defun azos/claude/--forget (port)
   (remhash port azos/claude/--buffers)
@@ -314,15 +320,18 @@ A directory name either way."
     (file-name-as-directory (match-string 1 list))))
 
 (defun azos/claude/--default-branch (root)
-  "The branch new worktrees in ROOT start from."
-  (let ((has (lambda (branch)
-               (azos/claude/--git root "rev-parse" "--verify" "--quiet"
-                                  (concat "refs/heads/" branch)))))
+  "The branch new worktrees in ROOT start from.
+origin/HEAD can name a branch that is gone; `git remote set-head origin
+--auto' fixes that."
+  (let ((has (lambda (ref)
+               (azos/claude/--git root "rev-parse" "--verify" "--quiet" ref))))
     (or (when-let* ((remote (azos/claude/--git root "symbolic-ref" "--short"
-                                               "refs/remotes/origin/HEAD")))
-          (let ((local (string-remove-prefix "origin/" remote)))
-            (if (funcall has local) local remote)))
-        (seq-find has '("main" "master"))
+                                               "refs/remotes/origin/HEAD"))
+                    (local (string-remove-prefix "origin/" remote)))
+          (cond ((funcall has (concat "refs/heads/" local)) local)
+                ((funcall has (concat "refs/remotes/" remote)) remote)))
+        (seq-find (lambda (branch) (funcall has (concat "refs/heads/" branch)))
+                  '("main" "master"))
         "HEAD")))
 
 (defun azos/claude/--read-name (root)
@@ -473,9 +482,8 @@ always start a new session; with two, start it in this checkout."
                  (azos/claude/--add-worktree root (azos/claude/--read-name root))))
           (t (azos/claude/--start-in dir)))))
 
-(defun azos/claude/switch-session ()
-  "Pick a Claude Code session and jump to it."
-  (interactive)
+(defun azos/claude/--read-session (prompt)
+  "Pick a Claude Code session with PROMPT; return its buffer."
   (let ((candidates
          (mapcar (lambda (buffer)
                    (cons (propertize (buffer-name buffer)
@@ -485,13 +493,289 @@ always start a new session; with two, start it in this checkout."
                  (azos/claude/buffers))))
     (unless candidates
       (user-error "No Claude Code sessions"))
-    (azos/claude/display
-     (cdr (assoc (completing-read "Claude Code session: " candidates nil t)
-                 candidates)))))
+    (cdr (assoc (completing-read prompt candidates nil t) candidates))))
+
+(defun azos/claude/switch-session ()
+  "Pick a Claude Code session and jump to it."
+  (interactive)
+  (azos/claude/display (azos/claude/--read-session "Claude Code session: ")))
 
 (define-key azos/llm-keymap (kbd "s") #'azos/claude/start)
 (define-key azos/llm-keymap (kbd "S") #'azos/claude/switch-session)
 (define-key azos/llm-keymap (kbd "i") #'claude-code-ide-menu)
+#+end_src
+
+* Agents
+
+=M-o a l= lists the Claude Code sessions, one line each: its name (the
+worktree's, which is also its =--name=), state, branch, commits ahead and
+behind the default branch (=+a -b=), =*= for uncommitted changes, and the
+last message it sent or was sent by another session. Worktrees under
+=.claude/worktrees/= of the listed repositories that no session runs in
+are listed too, with no state. Git details are read when the list is
+opened, on =g=, and when a session finishes a turn.
+
+| Key   | In the list                                                  |
+|-------+--------------------------------------------------------------|
+| =RET= | Go to the session; in a worktree without one, start one there |
+| =t=   | Tell the session something                                   |
+| =d=   | magit diff of its branch against the default branch          |
+| =M=   | Merge its branch into the default branch, in the main checkout |
+| =k=   | Kill the session; for a bare worktree, finish it (see Worktrees) |
+| =g=   | Refresh                                                      |
+
+Sessions message each other with Claude Code's own cross-session messaging
+(=SendMessage=, over a socket per session). The socket's message format
+isn't documented, so =M-o a t= (and =t= in the list) types the message
+into the session's prompt instead, as if typed there; a busy session
+queues it. With an active region, the region is sent along with its file
+and lines. Messages between sessions are noticed from their
+=SendMessage= tool calls.
+
+#+begin_src emacs-lisp
+(declare-function magit-diff-range "magit-diff")
+(declare-function vterm-send-return "vterm")
+
+(defun azos/claude/name (buffer)
+  "BUFFER's session name: its worktree's, else the one in its buffer name."
+  (if-let* ((worktree (buffer-local-value 'azos/claude/--worktree buffer)))
+      (file-name-nondirectory (directory-file-name worktree))
+    (let ((name (buffer-name buffer)))
+      (if (string-match "\\[\\(.*\\)\\]" name) (match-string 1 name) name))))
+
+
+(defvar azos/claude/--messages nil
+  "Messages sessions sent each other, newest first: (FROM TO SUMMARY).")
+
+(defun azos/claude/--note-message (buffer data)
+  "Remember a SendMessage call in BUFFER's session, given its hook DATA."
+  (when (and (equal (alist-get 'hook_event_name data) "PostToolUse")
+             (equal (alist-get 'tool_name data) "SendMessage"))
+    (let-alist (alist-get 'tool_input data)
+      (push (list (azos/claude/name buffer) (format "%s" .to)
+                  (or .summary
+                      (and (stringp .message)
+                           (car (split-string .message "\n")))
+                      ""))
+            azos/claude/--messages)
+      (setq azos/claude/--messages (seq-take azos/claude/--messages 200)))))
+
+(add-hook 'azos/claude/hook-functions #'azos/claude/--note-message)
+
+(defun azos/claude/--last-message (name)
+  "The last message session NAME sent or was sent, as a string."
+  (pcase (seq-find (pcase-lambda (`(,from ,to ,_))
+                     (or (equal from name) (string-prefix-p name to)))
+                   azos/claude/--messages)
+    ('nil "")
+    (`(,from ,to ,summary)
+     (if (equal from name)
+         (format "→ %s: %s" to summary)
+       (format "← %s: %s" from summary)))))
+
+(defun azos/claude/tell (buffer text)
+  "Type TEXT into the Claude Code session in BUFFER and send it.
+Interactively, pick the session; an active region goes along, with its
+file and lines."
+  (interactive
+   (let* ((region (and (use-region-p)
+                       (format "\n\n%s:%d-%d:\n```\n%s\n```"
+                               (or (buffer-file-name) (buffer-name))
+                               (line-number-at-pos (region-beginning))
+                               (line-number-at-pos (region-end))
+                               (buffer-substring-no-properties
+                                (region-beginning) (region-end)))))
+          (buffer (azos/claude/--read-session "Tell session: ")))
+     (list buffer
+           (concat (read-string (format "Tell %s: " (azos/claude/name buffer)))
+                   region))))
+  (with-current-buffer buffer
+    ;; As a paste, or the first newline would send it.
+    (vterm-send-string text (string-search "\n" text))
+    (vterm-send-return)))
+
+
+(defvar azos/claude/--git-info (make-hash-table :test #'equal)
+  "Directory -> (BRANCH AHEAD-BEHIND DIRTY), until refreshed.")
+
+(defun azos/claude/--git-info (dir)
+  "DIR's branch, \"+ahead -behind\" the default branch, and whether dirty."
+  (or (gethash dir azos/claude/--git-info)
+      (puthash dir
+               (let ((branch (azos/claude/--git dir "branch" "--show-current"))
+                     (counts (azos/claude/--git
+                              dir "rev-list" "--left-right" "--count"
+                              (concat (azos/claude/--default-branch
+                                       (azos/claude/--main-root dir))
+                                      "...HEAD"))))
+                 (list (or branch "")
+                       (pcase (and counts (split-string counts))
+                         (`(,behind ,ahead) (format "+%s -%s" ahead behind))
+                         (_ ""))
+                       (not (member (azos/claude/--git dir "status" "--porcelain")
+                                    '("" nil)))))
+               azos/claude/--git-info)))
+
+(defvar-local azos/claude/--list-root nil
+  "The repository the list was opened from, so its worktrees are listed.")
+
+(defun azos/claude/--list-entries ()
+  "Rows for the agents list: sessions, then worktrees without one."
+  (let* ((buffers (azos/claude/buffers))
+         (used (mapcar (lambda (buffer)
+                         (buffer-local-value 'azos/claude/--worktree buffer))
+                       buffers))
+         (roots (delete-dups
+                 (delq nil (cons azos/claude/--list-root
+                                 (mapcar (lambda (buffer)
+                                           (azos/claude/--main-root
+                                            (buffer-local-value 'default-directory buffer)))
+                                         buffers)))))
+         (bare (seq-remove
+                (lambda (dir) (member dir used))
+                (mapcan (lambda (root)
+                          (mapcar #'file-name-as-directory
+                                  (ignore-errors
+                                    (directory-files
+                                     (expand-file-name azos/claude/worktree-dir root)
+                                     t "\\`[^.]"))))
+                        roots)))
+         (row (lambda (id name state dir)
+                (pcase-let ((`(,branch ,counts ,dirty) (azos/claude/--git-info dir)))
+                  (list id (vector name state branch counts (if dirty "*" "")
+                                   (file-name-nondirectory
+                                    (directory-file-name (azos/claude/--main-root dir)))
+                                   (azos/claude/--last-message name)))))))
+    (append
+     (mapcar (lambda (buffer)
+               (let ((status (buffer-local-value 'azos/claude/--status buffer)))
+                 (funcall row buffer (azos/claude/name buffer)
+                          (propertize (symbol-name status)
+                                      'face (azos/agent-shell/status-face status))
+                          (buffer-local-value 'default-directory buffer))))
+             buffers)
+     (mapcar (lambda (dir)
+               (funcall row dir (file-name-nondirectory (directory-file-name dir))
+                        (propertize "-" 'face 'shadow) dir))
+             bare))))
+
+(defun azos/claude/--list-dir ()
+  "The directory of the list row at point."
+  (let ((id (or (tabulated-list-get-id) (user-error "No agent here"))))
+    (if (bufferp id) (buffer-local-value 'default-directory id) id)))
+
+(defun azos/claude/list-visit ()
+  "Go to this row's session, or start one in its worktree."
+  (interactive)
+  (let ((id (or (tabulated-list-get-id) (user-error "No agent here"))))
+    (if (bufferp id)
+        (azos/claude/display id)
+      (azos/claude/--start-in id))))
+
+(defun azos/claude/list-tell (text)
+  "Tell this row's session TEXT."
+  (interactive
+   (list (read-string (format "Tell %s: " (aref (tabulated-list-get-entry) 0)))))
+  (let ((id (tabulated-list-get-id)))
+    (unless (bufferp id)
+      (user-error "No session in this worktree"))
+    (azos/claude/tell id text)))
+
+(defun azos/claude/list-diff ()
+  "magit diff of this row's branch against the default branch."
+  (interactive)
+  (let ((default-directory (azos/claude/--list-dir)))
+    (magit-diff-range (concat (azos/claude/--default-branch
+                               (azos/claude/--main-root default-directory))
+                              "...HEAD"))))
+
+(defun azos/claude/list-merge ()
+  "Merge this row's branch into the default branch, in the main checkout.
+The main checkout has to be on the default branch."
+  (interactive)
+  (let* ((dir (azos/claude/--list-dir))
+         (root (azos/claude/--main-root dir))
+         (base (azos/claude/--default-branch root))
+         (branch (azos/claude/--git dir "branch" "--show-current")))
+    (unless (equal (azos/claude/--git root "branch" "--show-current") base)
+      (user-error "%s is not on %s" root base))
+    (when (yes-or-no-p (format "Merge %s into %s? " branch base))
+      (with-temp-buffer
+        (let ((default-directory root))
+          (unless (zerop (process-file "git" nil t nil "merge" "--no-edit" branch))
+            (user-error "Merge failed: %s" (string-trim (buffer-string))))))
+      (clrhash azos/claude/--git-info)
+      (revert-buffer)
+      (message "Merged %s into %s" branch base))))
+
+(defun azos/claude/list-kill ()
+  "Kill this row's session, or finish its bare worktree."
+  (interactive)
+  (let ((id (or (tabulated-list-get-id) (user-error "No agent here"))))
+    (if (bufferp id)
+        (when (yes-or-no-p (format "Kill session %s? " (azos/claude/name id)))
+          (kill-buffer id))
+      (azos/claude/--finish-worktree id))
+    (run-at-time 0.5 nil #'azos/claude/--refresh-list)))
+
+(defun azos/claude/list-refresh ()
+  "Re-read git details and redraw."
+  (interactive)
+  (clrhash azos/claude/--git-info)
+  (revert-buffer))
+
+(defvar-keymap azos/claude/list-mode-map
+  "RET" #'azos/claude/list-visit
+  "t" #'azos/claude/list-tell
+  "d" #'azos/claude/list-diff
+  "M" #'azos/claude/list-merge
+  "k" #'azos/claude/list-kill
+  "g" #'azos/claude/list-refresh)
+
+(define-derived-mode azos/claude/list-mode tabulated-list-mode "Agents"
+  "The Claude Code sessions and their worktrees."
+  (setq tabulated-list-format
+        [("Agent" 16 t) ("State" 8 t) ("Branch" 22 t) ("Base" 9 nil)
+         ("" 1 nil) ("Repo" 12 t) ("Last message" 0 nil)]
+        tabulated-list-entries #'azos/claude/--list-entries)
+  (tabulated-list-init-header))
+
+(defconst azos/claude/--list-buffer "*Claude agents*")
+
+(defun azos/claude/list ()
+  "List the Claude Code sessions and their worktrees."
+  (interactive)
+  (let ((root (azos/claude/--repo-root default-directory)))
+    (clrhash azos/claude/--git-info)
+    (with-current-buffer (get-buffer-create azos/claude/--list-buffer)
+      (azos/claude/list-mode)
+      (setq azos/claude/--list-root root)
+      (tabulated-list-print))
+    (pop-to-buffer azos/claude/--list-buffer)))
+
+(defvar azos/claude/--list-timer nil)
+
+(defun azos/claude/--refresh-list ()
+  "Redraw the list, if it's showing, keeping point."
+  (when-let* ((buffer (get-buffer azos/claude/--list-buffer))
+              ((get-buffer-window buffer t)))
+    (with-current-buffer buffer
+      (tabulated-list-print t))))
+
+(defun azos/claude/--list-on-hook (buffer data)
+  "Redraw the list soon after a hook event; re-read git after a turn."
+  (when (equal (alist-get 'hook_event_name data) "Stop")
+    (remhash (buffer-local-value 'default-directory buffer) azos/claude/--git-info))
+  (unless (timerp azos/claude/--list-timer)
+    (setq azos/claude/--list-timer
+          (run-with-timer 0.5 nil (lambda ()
+                                    (setq azos/claude/--list-timer nil)
+                                    (azos/claude/--refresh-list))))))
+
+(add-hook 'azos/claude/hook-functions #'azos/claude/--list-on-hook)
+
+(define-key azos/llm-keymap (kbd "l") #'azos/claude/list)
+(define-key azos/llm-keymap (kbd "t") #'azos/claude/tell)
 #+end_src
 
 * Tab bar
