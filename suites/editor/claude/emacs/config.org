@@ -97,7 +97,8 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
 
 (defconst azos/claude/--hook-events
   '(SessionStart UserPromptSubmit PreToolUse PostToolUse
-    PermissionRequest Notification Stop StopFailure))
+    PermissionRequest Notification Stop StopFailure
+    TaskCreated TaskCompleted TeammateIdle))
 
 (defconst azos/claude/--status-line
   (concat "jq -r '[.model.display_name, .effort.level,"
@@ -783,13 +784,68 @@ The main checkout has to be on the default branch."
 One square per Claude Code session, in agent-shell's status colors, each
 clickable. They replace the agent-shell squares.
 
+A session with unfinished tasks (its agent team's shared task list, or
+its own) shows how many are done after its square, =■3/5=, and lists
+them in the square's tooltip. The list is re-read from
+=~/.claude/tasks/= when a task is created or updated, or a teammate goes
+idle: a team's tasks are in =session-<first 8 of the session id>/=, a
+lone session's in =<session id>/=.
+
 #+begin_src emacs-lisp
+(defvar-local azos/claude/--tasks nil
+  "This session's tasks, in order: (STATUS . SUBJECT).")
+
+(defun azos/claude/--read-tasks (session-id)
+  "The tasks of SESSION-ID's team, else of the session itself."
+  (when-let* ((root (expand-file-name "tasks" (or (getenv "CLAUDE_CONFIG_DIR")
+                                                  "~/.claude")))
+              (dir (seq-find #'file-directory-p
+                             (list (expand-file-name
+                                    (concat "session-" (string-limit session-id 8))
+                                    root)
+                                   (expand-file-name session-id root)))))
+    (mapcar (lambda (file)
+              (let ((task (ignore-errors
+                            (with-temp-buffer
+                              (insert-file-contents file)
+                              (json-parse-buffer :object-type 'alist)))))
+                (cons (alist-get 'status task) (alist-get 'subject task))))
+            (sort (directory-files dir t "\\`[0-9]+\\.json\\'")
+                  (lambda (a b)
+                    (< (string-to-number (file-name-base a))
+                       (string-to-number (file-name-base b))))))))
+
+(defun azos/claude/--tasks-on-hook (buffer data)
+  "Re-read BUFFER's tasks when hook DATA says they may have changed."
+  (when (or (member (alist-get 'hook_event_name data)
+                    '("TaskCreated" "TaskCompleted" "TeammateIdle"))
+            (and (equal (alist-get 'hook_event_name data) "PostToolUse")
+                 (member (alist-get 'tool_name data) '("TaskCreate" "TaskUpdate"))))
+    (when-let* ((id (alist-get 'session_id data)))
+      (with-current-buffer buffer
+        (setq azos/claude/--tasks (azos/claude/--read-tasks id))))))
+
+(add-hook 'azos/claude/hook-functions #'azos/claude/--tasks-on-hook)
+
+(defun azos/claude/--tasks-help (tasks)
+  "TASKS as tooltip lines."
+  (mapconcat (pcase-lambda (`(,status . ,subject))
+               (format "\n%s %s"
+                       (pcase status
+                         ("completed" "✓") ("in_progress" "…") (_ "·"))
+                       subject))
+             tasks ""))
+
 (defun azos/tab-bar/claude-status-string ()
   "A row of colored squares, one per live Claude Code session."
   (mapconcat
    (lambda (buffer)
-     (let ((status (buffer-local-value 'azos/claude/--status buffer)))
-       (propertize "■"
+     (let* ((status (buffer-local-value 'azos/claude/--status buffer))
+            (tasks (buffer-local-value 'azos/claude/--tasks buffer))
+            (done (seq-count (lambda (task) (equal (car task) "completed")) tasks)))
+       (propertize (if (< done (length tasks))
+                       (format "■%d/%d" done (length tasks))
+                     "■")
                    'face (azos/agent-shell/status-face status)
                    'local-map (let ((map (make-sparse-keymap)))
                                 (define-key map [tab-bar mouse-1]
@@ -797,7 +853,8 @@ clickable. They replace the agent-shell squares.
                                     (interactive)
                                     (azos/claude/display buffer)))
                                 map)
-                   'help-echo (format "%s (%s)" (buffer-name buffer) status))))
+                   'help-echo (concat (format "%s (%s)" (buffer-name buffer) status)
+                                      (azos/claude/--tasks-help tasks)))))
    (azos/claude/buffers)
    ""))
 
