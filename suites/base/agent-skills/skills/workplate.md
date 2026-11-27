@@ -1,4 +1,4 @@
-Talk through daily/weekly task planning across all projects and keep the plan in a dedicated cross-project `workplate` node in org-roam.
+Talk through daily/weekly task planning across all projects and keep the plan in a dedicated cross-project `workplate` node in org-roam, and dispatch coding agents for the items they can do.
 
 ## When to use
 Invoke on `/workplate`, or whenever the user wants to plan today's tasks, think through a weekly schedule, or mentions "workplate".
@@ -18,6 +18,18 @@ This skill does not own task tracking — that's `todo` (per-project, in `<proje
   ** TODO [effort] (project) task description
   ```
 - Keep task wording close to the source TODO so it's recognizable, and always note the source project in parens — for DAV todos (see the `todo` skill), use `(dav:<list>)`
+- Items under `* Today` that a coding agent can do on its own carry an org tag and the repository to do it in (its main checkout), so they can be dispatched (see "Dispatch today's agents"):
+  ```
+  ** TODO [half-day] (project) task description                 :agent:
+  :PROPERTIES:
+  :REPO: ~/projects/project
+  :END:
+  ```
+  - `:agent:` — one session in a worktree of its own
+  - `:team:` — a larger feature: one session that forms and leads an agent team
+  - no tag — the user does it (reviews, conversations, decisions, anything outside a repository)
+
+  Optional notes for the agent go in the item's body, under the property drawer. Dispatching adds a `:DISPATCHED: <worktree>` property; keep it when carrying an item over.
 - The node links to each referenced project's `<project>/todos` node once (via `mcp__org-roam__add_link`), not per task
 
 ## Resolving a node's file
@@ -35,11 +47,22 @@ path for, and you need `Read` before any `Edit` regardless. If no exact-title ma
 2. Find candidate tasks: `mcp__org-roam__search_nodes` for todo nodes (title pattern `/todos`). `Read` each hit's `file` and collect its `* TODO` headings, noting the project name from the node title. If DAV todos are available (`command -v azos-dav-sync`), also run `azos-dav-sync` and collect `todo --porcelain list` — following the `todo` skill's DAV section, including its staleness note if the sync is skipped. Use their dates: overdue or due-today items should be surfaced first, and items whose `start` is still in the future are not yet relevant unless the user asks.
 3. Talk it through with the user conversationally: carry over any unfinished `** TODO` items under today's existing heading if replanning, surface newly-relevant items from each project's todo list, and gauge roughly how much is realistic for today. Keep it to a handful of items with loose effort tags — this is a realistic plate, not a packed schedule.
 4. Agree on today's list with the user, each tagged with a loose effort estimate.
-5. `Edit` the `workplate` file: replace the `* Today (...)` heading and its `**` items wholesale with the new date and list (don't append onto a stale day).
-6. For each referenced project not already linked from the node, add a link to its `<project>/todos` node via `mcp__org-roam__add_link`.
+5. Propose how each item gets done: `:agent:`, `:team:` or by the user (see Convention), and the repository for each agent or team item. Find the repository from the project's org-roam node, or ask; don't guess. Look for overlap: items that would change the same part of the same repository conflict when merged, so propose folding them into one `:team:` item, or dispatching one now and the other after it's merged. The user has the final say; agree on the split along with the list.
+6. `Edit` the `workplate` file: replace the `* Today (...)` heading and its `**` items wholesale with the new date and list (don't append onto a stale day).
+7. For each referenced project not already linked from the node, add a link to its `<project>/todos` node via `mcp__org-roam__add_link`.
+8. If any items are tagged `:agent:` or `:team:`, offer to dispatch them now (see below).
 
 ### Plan the week
 Same as "Plan today" but targets the `* This Week (...)` heading, using the Monday–Sunday date range of the current week. Keep it higher-level than the daily plan — a handful of themes/goals per project, not a granular task list.
+
+### Dispatch today's agents
+Starts a Claude Code session for each `:agent:` / `:team:` TODO under `* Today` that has a `:REPO:` and hasn't been dispatched yet, each in a worktree of its own, in auto mode, with the item and its notes as its first prompt.
+1. Check it's available: `emacsclient -e "(fboundp 'azos/claude/dispatch-workplate)"` must print `t`. If not (no Emacs, or no Claude Code in it), say so, and that the items can be started by hand.
+2. Name the items about to start and confirm with the user — they start working right away.
+3. Run `emacsclient -e '(azos/claude/dispatch-workplate "<workplate file>")'`. It prints the worktree names it started (`nil` if none), and records each in its item's `:DISPATCHED:` property, so `Read` the file again before any later `Edit`.
+4. Report what started. The user follows them in Emacs: the tab-bar squares, and `M-o a l` to list, diff and merge their branches.
+
+Branches are named from the item: when its source names an issue (a tracker addendum may define a format such as `(<tracker>:<KEY>)`), `<KEY>-<slug>`; otherwise `claude/<slug>`.
 
 ### Mark a workplate item done
 1. Resolve and `Read` the `workplate` node, unless already read earlier this session.

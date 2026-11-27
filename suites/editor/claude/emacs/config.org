@@ -95,6 +95,9 @@ while waiting in =read-event=; plain =accept-process-output= won't.)
 (defvar-local azos/claude/--worktree nil
   "The worktree this session was started in, or nil.")
 
+(defvar azos/claude/--extra-args nil
+  "Bound around starting a session: more CLI arguments, last a prompt.")
+
 (defconst azos/claude/--hook-events
   '(SessionStart UserPromptSubmit PreToolUse PostToolUse
     PermissionRequest Notification Stop StopFailure
@@ -191,7 +194,10 @@ A session in a worktree (see Worktrees below) is named after it."
                                  (concat " --name "
                                          (shell-quote-argument
                                           (file-name-nondirectory
-                                           (directory-file-name working-dir))))))))
+                                           (directory-file-name working-dir)))))
+                               (mapconcat (lambda (arg)
+                                            (concat " " (shell-quote-argument arg)))
+                                          azos/claude/--extra-args))))
          (result (apply orig buffer-name working-dir port args))
          (key (number-to-string port)))
     (unless (and azos/claude/--watch (file-notify-valid-p azos/claude/--watch))
@@ -335,15 +341,20 @@ origin/HEAD can name a branch that is gone; `git remote set-head origin
                   '("main" "master"))
         "HEAD")))
 
+(defun azos/claude/--name-free-p (root name &optional branch)
+  "Non-nil when worktree NAME and BRANCH are both unused in ROOT.
+BRANCH defaults to the prefix plus NAME."
+  (not (or (file-exists-p (expand-file-name
+                           name (expand-file-name azos/claude/worktree-dir root)))
+           (azos/claude/--git root "rev-parse" "--verify" "--quiet"
+                              (concat "refs/heads/"
+                                      (or branch
+                                          (concat azos/claude/worktree-branch-prefix
+                                                  name)))))))
+
 (defun azos/claude/--read-name (root)
   "Read a name for a new worktree in ROOT: free as a folder and a branch."
-  (let* ((dir (expand-file-name azos/claude/worktree-dir root))
-         (free (lambda (name)
-                 (not (or (file-exists-p (expand-file-name name dir))
-                          (azos/claude/--git root "rev-parse" "--verify" "--quiet"
-                                             (concat "refs/heads/"
-                                                     azos/claude/worktree-branch-prefix
-                                                     name))))))
+  (let* ((free (lambda (name) (azos/claude/--name-free-p root name)))
          (default (seq-find free (mapcar (lambda (n) (format "agent-%d" n))
                                          (number-sequence 1 1000))))
          name)
@@ -359,15 +370,17 @@ origin/HEAD can name a branch that is gone; `git remote set-head origin
               (t (message "%s is taken" input) (sit-for 1)))))
     name))
 
-(defun azos/claude/--add-worktree (root name)
-  "Make worktree NAME in ROOT on a new branch; return its directory."
+(defun azos/claude/--add-worktree (root name &optional branch)
+  "Make worktree NAME in ROOT on a new BRANCH; return its directory.
+BRANCH defaults to the prefix plus NAME."
   (let ((dir (file-name-as-directory
               (expand-file-name name (expand-file-name azos/claude/worktree-dir root))))
         (base (azos/claude/--default-branch root)))
     (with-temp-buffer
       (let ((default-directory root))
         (unless (zerop (process-file "git" nil t nil "worktree" "add" "-b"
-                                     (concat azos/claude/worktree-branch-prefix name)
+                                     (or branch
+                                         (concat azos/claude/worktree-branch-prefix name))
                                      dir base))
           (user-error "git worktree add failed: %s" (string-trim (buffer-string))))))
     dir))
@@ -777,6 +790,144 @@ The main checkout has to be on the default branch."
 
 (define-key azos/llm-keymap (kbd "l") #'azos/claude/list)
 (define-key azos/llm-keymap (kbd "t") #'azos/claude/tell)
+#+end_src
+
+* Dispatching the workplate
+
+=M-o a d= (=azos/claude/dispatch-workplate=; the workplate skill calls it
+through =emacsclient= once the plan is agreed) starts a session for each
+=TODO= under the workplate's =* Today= heading that is tagged =:agent:= or
+=:team:= and has a =:REPO:= property (the repository's main checkout):
+
+#+begin_example
+,** TODO [half-day] (proj) Make the thing faster                 :agent:
+:PROPERTIES:
+:REPO: ~/projects/proj
+:END:
+#+end_example
+
+Each gets a worktree of its own and a session in auto mode
+(=--permission-mode auto=), whose first prompt is the item, its notes
+and how to work: toward a branch ready for review, committed but not
+pushed. A =:team:= item's session is told to form an agent team and lead
+it. When the item's source names an issue, =(jira:TUN-21)= say, the
+branch is =TUN-21-<slug>= and the worktree =tun-21=; otherwise
+=claude/<slug>= and =<slug>=, the slug being the item's first words.
+The worktree's name goes in the item's =:DISPATCHED:= property, so running
+it again only starts the new ones. The workplate is the org-roam node
+titled =workplate=.
+
+#+begin_src emacs-lisp
+(declare-function org-roam-node-from-title-or-alias "org-roam-node")
+(declare-function org-roam-node-file "org-roam-node")
+
+(defvar azos/claude/dispatch-permission-mode "auto"
+  "Permission mode of the sessions `azos/claude/dispatch-workplate' starts.")
+
+(defun azos/claude/--slug (text words)
+  "TEXT's first WORDS words, lowercased and joined with hyphens."
+  (string-join (seq-take (split-string (downcase text) "[^[:alnum:]]+" t) words) "-"))
+
+(defun azos/claude/--dispatch-prompt (item notes project branch team)
+  "The first prompt for a session working on workplate ITEM."
+  (concat
+   "Task from today's workplate: " item "\n"
+   (if (string-empty-p notes) "" (concat "\nNotes on it:\n" notes "\n"))
+   "\nProject: " project ". You're in a worktree of your own, on the new branch "
+   branch ", made from the default branch; other sessions work on other"
+   " tasks in other worktrees.\n"
+   (if team
+       "\nThis is a larger feature: plan it, then form an agent team for it and lead it. Split it into pieces that touch different files, with a shared task list.\n"
+     "")
+   "\nWork toward a branch that is ready for review: commit as you go and"
+   " run the project's checks. Don't push, open pull requests or change the"
+   " issue tracker. If you're blocked on a decision only the user can make,"
+   " ask it and stop. When done, sum up what changed and what to look at.\n"))
+
+(defun azos/claude/--dispatch-entry ()
+  "Start a session for the workplate item at point; return its worktree name."
+  (let* ((item (substring-no-properties (org-get-heading t t t t)))
+         (team (member "team" (org-get-tags nil t)))
+         (root (azos/claude/--repo-root (expand-file-name (org-entry-get nil "REPO"))))
+         (notes (save-excursion
+                  (let ((end (org-entry-end-position)))
+                    (org-end-of-meta-data t)
+                    (if (< (point) end)
+                        (string-trim (buffer-substring-no-properties (point) end))
+                      ""))))
+         ;; [effort] (source) text, where links in the text become their labels.
+         (_ (string-match "\\`\\(?:\\[[^]]*\\] *\\)?\\(?:(\\([^)]*\\)) *\\)?\\(.*\\)" item))
+         (source (or (match-string 1 item) ""))
+         (text (replace-regexp-in-string
+                "\\[\\[[^]]*\\]\\[\\([^]]*\\)\\]\\]" "\\1" (match-string 2 item)))
+         (key (and (string-match "\\`[^:]+:\\([[:alpha:]][[:alnum:]]*-[0-9]+\\)\\'" source)
+                   (match-string 1 source)))
+         (slug (azos/claude/--slug (if key (string-remove-prefix key (string-trim text)) text)
+                                   5))
+         (base-name (if key (downcase key) (azos/claude/--slug text 3)))
+         (base-branch (if key (concat key "-" slug)
+                        (concat azos/claude/worktree-branch-prefix slug)))
+         (n (seq-find (lambda (n)
+                        (azos/claude/--name-free-p
+                         root (if (= n 1) base-name (format "%s-%d" base-name n))
+                         (if (= n 1) base-branch (format "%s-%d" base-branch n))))
+                      (number-sequence 1 100)))
+         (name (if (= n 1) base-name (format "%s-%d" base-name n)))
+         (branch (if (= n 1) base-branch (format "%s-%d" base-branch n))))
+    (unless root
+      (user-error "Not a git repository: %s" (org-entry-get nil "REPO")))
+    (let ((azos/claude/--extra-args
+           (list "--permission-mode" azos/claude/dispatch-permission-mode
+                 (azos/claude/--dispatch-prompt
+                  item notes
+                  (if (string-empty-p source)
+                      (file-name-nondirectory (directory-file-name root))
+                    source)
+                  branch team))))
+      ;; Selecting the session's window makes its buffer current.
+      (save-current-buffer
+        (save-excursion
+          (azos/claude/--start-in (azos/claude/--add-worktree root name branch)))))
+    (org-entry-put nil "DISPATCHED" name)
+    name))
+
+(defun azos/claude/dispatch-workplate (&optional file)
+  "Start a session for each agent or team item under Today in the workplate.
+FILE is the workplate's file; by default, the org-roam node's. Return the
+names of the worktrees started."
+  (interactive)
+  (require 'org-roam)
+  (let* ((file (or file
+                   (when-let* ((node (org-roam-node-from-title-or-alias "workplate")))
+                     (org-roam-node-file node))
+                   (user-error "No workplate node")))
+         (tab (alist-get 'name (tab-bar--current-tab)))
+         markers started)
+    (with-current-buffer (find-file-noselect file)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (unless (re-search-forward "^\\* Today\\b" nil t)
+         (user-error "No Today heading in %s" file))
+       (org-map-entries
+        (lambda ()
+          (when (and (= (org-current-level) 2)
+                     (equal (org-get-todo-state) "TODO")
+                     (org-entry-get nil "REPO")
+                     (not (org-entry-get nil "DISPATCHED")))
+            (push (point-marker) markers)))
+        "+agent|+team" 'tree)
+       (dolist (marker (nreverse markers))
+         (goto-char marker)
+         (push (azos/claude/--dispatch-entry) started)
+         (set-marker marker nil)))
+      (save-buffer))
+    (tab-bar-switch-to-tab tab)
+    (message (if started
+                 (format "Started %s" (string-join (reverse started) ", "))
+               "Nothing to dispatch"))
+    (reverse started)))
+
+(define-key azos/llm-keymap (kbd "d") #'azos/claude/dispatch-workplate)
 #+end_src
 
 * Tab bar
