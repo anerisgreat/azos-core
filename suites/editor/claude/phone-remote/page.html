@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1f1e1d">
+<title>Claude Remote</title>
+<style>
+  :root {
+    --bg: #faf9f5; --card: #ffffff; --ink: #1f1e1d; --quiet: #6b6a65;
+    --line: #e3e1da; --accent: #c96442; --good: #3f8f5a; --warn: #c58a1a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1f1e1d; --card: #2a2927; --ink: #f2f0ea; --quiet: #a8a69e;
+            --line: #3b3a37; --accent: #d97757; --good: #5fb27a; --warn: #e0a83a; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.4 -apple-system, system-ui, sans-serif; display: flex; flex-direction: column;
+         padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+  h1 { font-size: 18px; margin: 0; }
+  .link { font-size: 13px; color: var(--quiet); }
+  .link.up { color: var(--good); }
+  .sessions { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1; }
+  .session { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px;
+             background: var(--card); border: 1px solid var(--line); text-align: left;
+             color: var(--ink); font: inherit; width: 100%; }
+  .session.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--good); flex: none; }
+  .dot.busy { background: var(--warn); animation: pulse 1.2s infinite; }
+  .dot.blocked { background: var(--accent); }
+  .dot.recording { background: var(--accent); animation: pulse .6s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .meta { color: var(--quiet); font-size: 13px; overflow-wrap: anywhere; }
+  .empty { color: var(--quiet); padding: 12px 0; }
+  .controls { margin-top: 12px; }
+  .meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-bottom: 12px; }
+  .meter div { height: 100%; width: 0; background: var(--accent); transition: width .05s; }
+  .buttons { display: grid; grid-template-columns: 1fr; gap: 8px; }
+  .buttons.recording { grid-template-columns: 2fr 1fr; }
+  button.big { padding: 28px 16px; border-radius: 16px; border: 1px solid var(--line); font: inherit;
+               font-size: 20px; font-weight: 600; background: var(--ink); color: var(--bg);
+               -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+  button.big.recording { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.cancel { background: var(--card); color: var(--ink); font-size: 17px; }
+  button:disabled { opacity: .45; }
+  .note { color: var(--quiet); font-size: 14px; margin-top: 10px; min-height: 1.4em; }
+</style>
+</head>
+<body>
+<header><h1>Claude Remote</h1><span class="link" id="link">offline</span></header>
+<div id="unpaired" hidden>
+  <p>This phone is not paired. On the laptop run <code>azos-phone-remote pair</code> and open the link it prints.</p>
+</div>
+<div class="sessions" id="sessions" hidden></div>
+<div class="controls" id="controls" hidden>
+  <div class="meter"><div id="level"></div></div>
+  <div class="buttons" id="buttons">
+    <button class="big" id="talk">Talk</button>
+    <button class="big cancel" id="cancel" hidden>Cancel</button>
+  </div>
+  <div class="note" id="note"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+};
+// Phone mics come in quiet; boost before the 16-bit conversion.
+const GAIN = 4;
+let token = store.get("token");
+let picked = store.get("session");
+let list = [];
+let ws = null, wsReady = false, recording = false, pending = false;
+let audio = null;  // {ctx, stream, node, analyser}
+
+function note(text) { $("note").textContent = text; }
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (token || "") },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { token = null; show(); }
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function pairFromLink() {
+  const m = location.hash.match(/pair=([A-Za-z0-9]+)/);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname);
+  try {
+    const { token: t } = await api("/api/pair", { code: m[1] });
+    token = t; store.set("token", t); note("Paired.");
+  } catch (e) { note("Pairing failed: " + e.message); }
+}
+
+function show() {
+  $("unpaired").hidden = !!token;
+  $("sessions").hidden = $("controls").hidden = !token;
+}
+
+const statusWords = { busy: "working", blocked: "needs you", ready: "ready" };
+
+function render() {
+  const box = $("sessions");
+  box.replaceChildren();
+  if (!list.length) {
+    const p = document.createElement("div");
+    p.className = "empty";
+    p.textContent = "No Claude Code sessions open in Emacs.";
+    box.append(p);
+  }
+  if (!list.some(s => s.id === picked) && list.length && !recording) picked = list[0].id;
+  for (const s of list) {
+    const b = document.createElement("button");
+    b.className = "session" + (s.id === picked ? " picked" : "");
+    const dot = document.createElement("span");
+    dot.className = "dot " + (s.recording ? "recording" : s.status);
+    const text = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = s.name.replace(/^\*claude-code\[(.*)\]\*$/, "$1");
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = s.cwd.replace(/^\/home\/[^/]+/, "~").replace(/\/$/, "") +
+      " · " + (s.recording ? "listening" : statusWords[s.status] || s.status);
+    text.append(name, meta);
+    b.append(dot, text);
+    b.onclick = () => { if (!recording) { picked = s.id; store.set("session", s.id); render(); } };
+    box.append(b);
+  }
+  updateButtons();
+}
+
+function updateButtons() {
+  $("talk").textContent = pending ? "…" : recording ? "Send" : "Talk";
+  $("talk").classList.toggle("recording", recording);
+  $("buttons").classList.toggle("recording", recording);
+  $("cancel").hidden = !recording;
+  $("talk").disabled = pending || !wsReady || (!recording && !list.some(s => s.id === picked));
+}
+
+async function refresh() {
+  if (!token) return;
+  try { list = (await api("/api/sessions")).sessions; render(); }
+  catch (e) { if (token) note("Cannot reach the laptop: " + e.message); }
+}
+
+// --- WebSocket ---------------------------------------------------------------
+
+function connect() {
+  if (!token || ws) return;
+  ws = new WebSocket("wss://" + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send(JSON.stringify({ type: "hello", token }));
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "hello") {
+      wsReady = msg.ok;
+      $("link").textContent = msg.ok ? "connected" : "not paired";
+      $("link").classList.toggle("up", msg.ok);
+      if (!msg.ok) { token = null; show(); }
+    } else if (msg.type === "recording") {
+      recording = true; pending = false; note("Listening — Send when you're done.");
+    } else if (msg.type === "stopped") {
+      recording = false; pending = false; note(msg.sent ? "Sent." : "Cancelled.");
+      refresh();
+    } else if (msg.type === "error") {
+      recording = false; pending = false; note(msg.message);
+    }
+    updateButtons();
+  };
+  ws.onclose = () => {
+    ws = null; wsReady = false; recording = false; pending = false;
+    $("link").textContent = "offline"; $("link").classList.remove("up");
+    updateButtons();
+    setTimeout(connect, 2000);
+  };
+}
+
+// --- microphone ----------------------------------------------------------------
+
+const workletCode = `
+class Down extends AudioWorkletProcessor {
+  constructor() { super(); this.ratio = sampleRate / 16000; this.acc = 0; this.buf = []; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.acc += 1;
+      if (this.acc >= this.ratio) { this.acc -= this.ratio; this.buf.push(ch[i]); }
+    }
+    if (this.buf.length >= 800) {
+      const pcm = new Int16Array(this.buf.splice(0, 800).map(v => Math.max(-1, Math.min(1, v * ${GAIN})) * 32767));
+      this.port.postMessage(pcm.buffer, [pcm.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("down", Down);`;
+
+async function openMic() {
+  if (audio) { await audio.ctx.resume(); return; }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream);
+  const url = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+  await ctx.audioWorklet.addModule(url);
+  const node = new AudioWorkletNode(ctx, "down");
+  node.port.onmessage = ev => { if (recording && ws && ws.readyState === 1) ws.send(ev.data); };
+  src.connect(node);
+  const analyser = ctx.createAnalyser();
+  src.connect(analyser);
+  audio = { ctx, stream, node, analyser };
+  const data = new Uint8Array(analyser.fftSize);
+  (function meter() {
+    if (!audio) return;
+    analyser.getByteTimeDomainData(data);
+    let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v - 128));
+    $("level").style.width = recording ? Math.min(100, peak * GAIN / 1.28) + "%" : "0";
+    requestAnimationFrame(meter);
+  })();
+}
+
+function closeMic() {
+  if (!audio) return;
+  audio.stream.getTracks().forEach(t => t.stop());
+  audio.ctx.close();
+  audio = null;
+}
+
+$("talk").onclick = async () => {
+  if (pending || !wsReady) return;
+  if (recording) {
+    pending = true; updateButtons();
+    ws.send(JSON.stringify({ type: "stop" }));
+    return;
+  }
+  pending = true; updateButtons();
+  try { await openMic(); }
+  catch (e) { pending = false; updateButtons(); note("Microphone: " + e.message); return; }
+  ws.send(JSON.stringify({ type: "start", session: picked }));
+};
+$("cancel").onclick = () => {
+  if (!recording) return;
+  pending = true; updateButtons();
+  ws.send(JSON.stringify({ type: "cancel" }));
+};
+
+// --- page lifecycle --------------------------------------------------------------
+
+async function wakeLock() {
+  try { if (navigator.wakeLock && !document.hidden) await navigator.wakeLock.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    // Leaving the page mid-recording cancels it, and the mic is released.
+    if (recording && ws) ws.send(JSON.stringify({ type: "cancel" }));
+    closeMic();
+  } else { wakeLock(); refresh(); connect(); }
+});
+
+(async () => {
+  await pairFromLink();
+  show(); wakeLock(); refresh(); connect();
+  setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+})();
+</script>
+</body>
+</html>

@@ -145,8 +145,9 @@
       (lib.mkIf (cfg.ide.enable && config.azos.emacs.enable) {
         # The CLI status line set up in emacs/config.org uses jq.
         home.packages = [pkgs.jq];
-        # Where C-u M-o a s and workplate dispatch put session worktrees.
-        programs.git.ignores = [".claude/worktrees/"];
+        # Session worktrees (C-u M-o a s, workplate dispatch) and per-repo
+        # local Claude settings.
+        programs.git.ignores = [".claude/worktrees/" "**/.claude/settings.local.json"];
         azos.emacs.pkgs = [pkgs.azos-emacs-claude];
         azos.emacs.enabledSuites = ["azos-emacs-claude"];
       })

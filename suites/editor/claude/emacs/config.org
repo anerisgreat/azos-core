@@ -1176,6 +1176,79 @@ reply. Without a session, call FALLBACK if given."
           (fallback (funcall fallback)))))
 #+end_src
 
+* Phone remote
+
+The phone remote's hub (=azos.claude.phoneRemote=) drives sessions through
+=emacsclient=, so it needs no window focus. =azos/claude/sessions-json=
+lists the sessions, each with the session id from its last hook event and
+its state. =azos/claude/session-key= taps Space in the session with a given
+id, which starts or stops dictation in voice mode =tap=, or Escape, which
+cancels a recording.
+
+#+begin_src emacs-lisp
+(defun azos/claude/--hook-data (port)
+  "The last hook event of the session on PORT, as an alist."
+  (ignore-errors
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name (concat port ".hook")
+                                              azos/claude/state-dir))
+      (json-parse-buffer :object-type 'alist :null-object nil))))
+
+(defun azos/claude/--session-buffer (id)
+  "The live session buffer whose Claude Code session id is ID."
+  (catch 'found
+    (maphash (lambda (port buffer)
+               (when (and (buffer-live-p buffer)
+                          (equal id (alist-get 'session_id
+                                               (azos/claude/--hook-data port))))
+                 (throw 'found buffer)))
+             azos/claude/--buffers)
+    nil))
+
+(defun azos/claude/sessions-json ()
+  "Live sessions as a JSON array of id, name, directory and state."
+  (let (sessions)
+    (maphash
+     (lambda (port buffer)
+       (let ((id (and (buffer-live-p buffer)
+                      (alist-get 'session_id (azos/claude/--hook-data port)))))
+         (when id
+           (push `((id . ,id)
+                   (name . ,(buffer-name buffer))
+                   (cwd . ,(buffer-local-value 'default-directory buffer))
+                   (status . ,(symbol-name
+                               (buffer-local-value 'azos/claude/--status buffer))))
+                 sessions))))
+     azos/claude/--buffers)
+    (json-encode (vconcat sessions))))
+
+(defun azos/claude/session-key (id key)
+  "Tap KEY in the session with id ID.
+KEY is \"talk\" (empty the prompt, then Space), \"space\" or
+\"escape\". Return non-nil when there is such a session.
+
+Emptying the prompt matters because voice mode tap only starts on an
+empty prompt (otherwise Space types a space), and transcripts under
+three words are left there instead of submitted."
+  (let ((buffer (azos/claude/--session-buffer id)))
+    (when buffer
+      (azos/claude/stop-speech)
+      (with-current-buffer buffer
+        (pcase key
+          ("talk"
+           ;; End of line, kill forward (joins the next line), kill back
+           ;; (joins the previous one): a few rounds empty a short
+           ;; multi-line prompt and do nothing to an empty one.
+           (dotimes (_ 4)
+             (vterm-send-key "e" nil nil t)
+             (vterm-send-key "k" nil nil t)
+             (vterm-send-key "u" nil nil t))
+           (vterm-send-string " "))
+          ("space" (vterm-send-string " "))
+          ("escape" (vterm-send-key "<escape>"))))
+      t)))
+#+end_src
+
 * Provide
 
 #+begin_src emacs-lisp
