@@ -138,13 +138,31 @@ Here are a few examples:
   "Shell command that locks the screen.
 Set from Nix (azos.exwm.lockCommand) via ~/.emacs.d/extra/azos-exwm-host.el.")
 
+(defvar azos/exwm/lock-hook nil
+  "Hook run when `azos/exwm/lock' locks the screen.")
+
+(defvar azos/exwm/unlock-hook nil
+  "Hook run when the lock command started by `azos/exwm/lock' exits.")
+
+(defun azos/exwm/lock ()
+  "Lock the screen with `azos/exwm/lock-command'.
+Runs `azos/exwm/lock-hook' now and `azos/exwm/unlock-hook' once the
+locker exits (X lockers run until unlocked)."
+  (interactive)
+  (run-hooks 'azos/exwm/lock-hook)
+  (make-process
+   :name "azos-lock"
+   :command (list shell-file-name shell-command-switch azos/exwm/lock-command)
+   :noquery t
+   :sentinel (lambda (proc _event)
+               (unless (process-live-p proc)
+                 (run-hooks 'azos/exwm/unlock-hook)))))
+
 (add-hook 'azos/exwm/load-hook (lambda ()
     (setq exwm-input-global-keys
       `(
         ;; Bind "s-<f2>" to lock the screen (azos.exwm.lockCommand).
-        ([s-f2] . (lambda ()
-            (interactive)
-            (start-process-shell-command "azos-lock" nil azos/exwm/lock-command)))
+        ([s-f2] . azos/exwm/lock)
         ([s-tab] . persp-switch)
         ;; Bind "s-r" to exit char-mode and fullscreen mode.
         ([?\s-r] . exwm-reset)
@@ -898,6 +916,175 @@ https://emacs.stackexchange.com/questions/7653/elisp-code-to-check-for-internet-
          (cl-pushnew 'azos/network/start-test-proc
                      azos/tab-bar/right-update-group)
          ))
+#+end_src
+
+** Animated background
+
+=azos-bg= (=azos.exwm.background=, see =../background/default.nix=) draws a
+slowly morphing pattern in a window under everything. picom runs a
+colour-to-alpha shader on Emacs frames whose =_AZOS_BG= property is 1: pixels
+at the background colour turn transparent, anything else keeps exactly its
+look over that colour, so text stays fully opaque.
+
+The property is only set once the renderer reports a composited frame, and is
+cleared when it stops or dies, so a frame never goes see-through over
+nothing. While no Emacs window is visible (an X app fills every workspace on
+screen) or the screen is locked, the renderer is paused with SIGSTOP; its last
+frame stays on screen. The frame rate follows the power state (D-Bus:
+power-profiles-daemon's profile, UPower's OnBattery) and is sent to the
+renderer on its stdin as it changes; the animation's pace stays the same.
+
+#+begin_src emacs-lisp
+(defvar azos/exwm/bg-command nil
+  "Command line that runs the azos-bg renderer.
+Set from Nix (azos.exwm.background) via
+~/.emacs.d/extra/azos-exwm-background.el.")
+
+(defvar azos/exwm/bg-fps-by-profile nil
+  "Alist (PROFILE . FPS) for power-profiles-daemon profiles.
+Set from Nix (azos.exwm.background.fpsByProfile).")
+
+(defvar azos/exwm/bg-ac-fps nil
+  "FPS while on AC power whatever the profile, or nil to follow the profile.
+Set from Nix (azos.exwm.background.acFps).")
+
+(defvar azos/exwm/bg--process nil)
+(defvar azos/exwm/bg--shown nil
+  "Non-nil while Emacs frames let the background show through.")
+(defvar azos/exwm/bg--paused nil)
+(defvar azos/exwm/bg--locked nil)
+(defvar azos/exwm/bg--dbus-signals nil)
+
+(defun azos/exwm/bg--mark-frame (frame)
+  "Set FRAME's _AZOS_BG property to match `azos/exwm/bg--shown'."
+  (when (and (frame-live-p frame) (eq (framep frame) 'x)
+             (not (frame-parent frame)))
+    (x-change-window-property "_AZOS_BG" (list (if azos/exwm/bg--shown 1 0))
+                              frame "CARDINAL" 32 t)))
+
+(defun azos/exwm/bg--show (show)
+  (setq azos/exwm/bg--shown show)
+  (mapc #'azos/exwm/bg--mark-frame (frame-list)))
+
+(add-hook 'after-make-frame-functions #'azos/exwm/bg--mark-frame)
+
+(defun azos/exwm/bg--filter (_proc output)
+  (dolist (line (split-string output "\n" t))
+    (pcase line
+      ("composited" (azos/exwm/bg--show t))
+      ("uncomposited" (azos/exwm/bg--show nil)))))
+
+(defun azos/exwm/bg--sentinel (proc _event)
+  (unless (process-live-p proc)
+    (when (eq proc azos/exwm/bg--process)
+      (setq azos/exwm/bg--process nil)
+      (azos/exwm/bg--show nil)
+      (message "azos-bg exited (%s); see the \" *azos-bg*\" buffer"
+               (process-exit-status proc)))))
+
+(defun azos/exwm/bg--visible-p ()
+  "Non-nil if a workspace on screen shows an Emacs (non-X) buffer."
+  (seq-some (lambda (frame)
+              (and (exwm-workspace--active-p frame)
+                   (seq-some (lambda (window)
+                               (not (eq (buffer-local-value
+                                         'major-mode (window-buffer window))
+                                        'exwm-mode)))
+                             (window-list frame 'never))))
+            exwm-workspace--list))
+
+(defun azos/exwm/bg--update (&rest _)
+  "Pause or resume the renderer to match what is on screen."
+  (when (process-live-p azos/exwm/bg--process)
+    (let ((pause (or azos/exwm/bg--locked
+                     (not (ignore-errors (azos/exwm/bg--visible-p))))))
+      (unless (eq pause azos/exwm/bg--paused)
+        (signal-process azos/exwm/bg--process (if pause 'SIGSTOP 'SIGCONT))
+        (setq azos/exwm/bg--paused pause)))))
+
+(defun azos/exwm/bg--system-property (service path interface property)
+  (when (featurep 'dbusbind)
+    (ignore-errors (dbus-get-property :system service path interface property))))
+
+(defun azos/exwm/bg--fps ()
+  "Frame rate for the current power state, or nil for the renderer's default.
+On AC power that is `azos/exwm/bg-ac-fps'; otherwise the active
+power-profiles-daemon profile's entry in `azos/exwm/bg-fps-by-profile'.
+Without UPower, the machine counts as on AC."
+  (let ((on-battery (azos/exwm/bg--system-property
+                     "org.freedesktop.UPower" "/org/freedesktop/UPower"
+                     "org.freedesktop.UPower" "OnBattery"))
+        (profile (azos/exwm/bg--system-property
+                  "net.hadess.PowerProfiles" "/net/hadess/PowerProfiles"
+                  "net.hadess.PowerProfiles" "ActiveProfile")))
+    (or (and azos/exwm/bg-ac-fps (not on-battery) azos/exwm/bg-ac-fps)
+        (cdr (assoc profile azos/exwm/bg-fps-by-profile)))))
+
+(defun azos/exwm/bg--apply-fps (&rest _)
+  "Tell the renderer the frame rate for the current power state."
+  (let ((fps (azos/exwm/bg--fps)))
+    (when (and fps (process-live-p azos/exwm/bg--process))
+      (process-send-string azos/exwm/bg--process (format "fps %s\n" fps)))))
+
+(defun azos/exwm/bg--watch-power (watch)
+  "Follow (WATCH non-nil) or stop following power profile and AC changes."
+  (mapc #'dbus-unregister-object azos/exwm/bg--dbus-signals)
+  (setq azos/exwm/bg--dbus-signals nil)
+  (when (and watch (featurep 'dbusbind))
+    (dolist (sp '(("org.freedesktop.UPower" . "/org/freedesktop/UPower")
+                  ("net.hadess.PowerProfiles" . "/net/hadess/PowerProfiles")))
+      (when-let* ((sig (ignore-errors
+                         (dbus-register-signal
+                          :system (car sp) (cdr sp)
+                          "org.freedesktop.DBus.Properties" "PropertiesChanged"
+                          #'azos/exwm/bg--apply-fps))))
+        (push sig azos/exwm/bg--dbus-signals)))))
+
+(defun azos/exwm/bg-stop ()
+  "Stop the animated background; Emacs frames turn opaque again."
+  (interactive)
+  (azos/exwm/bg--watch-power nil)
+  (azos/exwm/bg--show nil)
+  (let ((proc azos/exwm/bg--process))
+    (setq azos/exwm/bg--process nil)
+    (when (process-live-p proc)
+      (delete-process proc))))
+
+(defun azos/exwm/bg-start ()
+  "(Re)start the animated background (azos.exwm.background)."
+  (interactive)
+  (unless azos/exwm/bg-command
+    (user-error "azos.exwm.background is not enabled"))
+  (azos/exwm/bg-stop)
+  (setq azos/exwm/bg--paused nil
+        azos/exwm/bg--process
+        (make-process :name "azos-bg"
+                      :buffer " *azos-bg*"
+                      :command azos/exwm/bg-command
+                      :connection-type 'pipe
+                      :noquery t
+                      :filter #'azos/exwm/bg--filter
+                      :sentinel #'azos/exwm/bg--sentinel))
+  (azos/exwm/bg--watch-power t)
+  (azos/exwm/bg--apply-fps)
+  (azos/exwm/bg--update))
+
+(defun azos/exwm/bg-toggle ()
+  "Start the animated background, or stop it if it is running."
+  (interactive)
+  (if (process-live-p azos/exwm/bg--process)
+      (azos/exwm/bg-stop)
+    (azos/exwm/bg-start)))
+
+(add-hook 'window-configuration-change-hook #'azos/exwm/bg--update)
+(add-hook 'window-buffer-change-functions #'azos/exwm/bg--update)
+(add-hook 'exwm-workspace-switch-hook #'azos/exwm/bg--update)
+(add-hook 'exwm-randr-refresh-hook #'azos/exwm/bg--update)
+(add-hook 'azos/exwm/lock-hook
+          (lambda () (setq azos/exwm/bg--locked t) (azos/exwm/bg--update)))
+(add-hook 'azos/exwm/unlock-hook
+          (lambda () (setq azos/exwm/bg--locked nil) (azos/exwm/bg--update)))
+(add-hook 'kill-emacs-hook #'azos/exwm/bg-stop)
 #+end_src
 
 ** EXWM Ending
