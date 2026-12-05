@@ -22,6 +22,7 @@ agent-shell itself stays available through =M-x agent-shell=.
 (defvar claude-code-ide-cli-extra-flags)
 (defvar claude-code-ide-prevent-reflow-glitch)
 (defvar vterm-mode-hook)
+(defvar vterm-mode-map)
 (declare-function vterm-send-key "vterm")
 (declare-function vterm-send-string "vterm")
 (declare-function claude-code-ide-emacs-tools-setup "claude-code-ide-emacs-tools")
@@ -1146,6 +1147,31 @@ hook checks it when it runs.
     (azos/claude/stop-speech)))
 
 (add-hook 'pre-command-hook #'azos/claude/--stop-speech-on-space)
+#+end_src
+
+* Ctrl+Enter submits
+
+With =azos.claude.ctrlEnterSubmit= on, Enter inserts a newline in Claude
+Code and alt+enter submits (=~/.claude/keybindings.json=). vterm sends
+Enter for C-RET, so in Claude Code sessions C-RET sends ESC RET
+(alt+enter) instead. Other vterm buffers keep vterm's own behaviour. The
+Nix module sets =azos/claude/ctrl-enter-submit= in
+=~/.emacs.d/extra/azos-claude.el=, which loads after this package.
+
+#+begin_src emacs-lisp
+(defvar azos/claude/ctrl-enter-submit nil
+  "Non-nil when azos.claude.ctrlEnterSubmit is on; set by the Nix module.")
+
+(defun azos/claude/submit ()
+  "Submit the Claude Code prompt (alt+enter); elsewhere act as vterm does."
+  (interactive)
+  (if (and azos/claude/ctrl-enter-submit
+           (memq (current-buffer) (azos/claude/buffers)))
+      (vterm-send-string "\e\r")
+    (vterm-send-key "<return>" nil nil t)))
+
+(with-eval-after-load 'vterm
+  (define-key vterm-mode-map (kbd "<C-return>") #'azos/claude/submit))
 #+end_src
 
 * Dictation

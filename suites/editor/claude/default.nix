@@ -46,6 +46,18 @@
           existed when it started.
         '';
       };
+      ctrlEnterSubmit.enable = lib.mkOption {
+        default = false;
+        example = true;
+        type = lib.types.bool;
+        description = ''
+          In Claude Code, Enter inserts a newline and Ctrl+Enter submits
+          (also in the slash-command menu). Installs
+          ~/.claude/keybindings.json, replacing a hand-made one. vterm
+          can't tell C-RET from RET, so in claude-code-ide sessions Emacs
+          sends alt+enter for C-RET, which is bound to submit too.
+        '';
+      };
       teams.enable = lib.mkOption {
         default = cfg.enable;
         defaultText = lib.literalExpression "config.azos.claude.enable";
@@ -100,6 +112,38 @@
         '';
       })
 
+      (lib.mkIf (cfg.enable && cfg.ctrlEnterSubmit.enable) {
+        home.file.".claude/keybindings.json" = {
+          # Replaces a hand-made file once, instead of failing the switch.
+          force = true;
+          text = builtins.toJSON {
+            "$schema" = "https://www.schemastore.org/claude-code-keybindings.json";
+            "$docs" = "https://code.claude.com/docs/en/keybindings";
+            bindings = [
+              {
+                context = "Chat";
+                bindings = {
+                  enter = "chat:newline";
+                  "alt+enter" = "chat:submit"; # what Emacs sends for C-RET
+                  "ctrl+enter" = "chat:submit"; # terminals that report it
+                };
+              }
+              {
+                # chat:submit is a no-op while the slash-command menu is open,
+                # and the Chat enter binding would swallow the menu's own
+                # Enter. Must come after Chat: the last matching binding wins.
+                context = "Autocomplete";
+                bindings = {
+                  enter = "autocomplete:accept";
+                  "alt+enter" = "autocomplete:accept";
+                  "ctrl+enter" = "autocomplete:accept";
+                };
+              }
+            ];
+          };
+        };
+      })
+
       (lib.mkIf cfg.enable {
         home.activation.claudeTeams = lib.hm.dag.entryAfter ["writeBoundary"] ''
           SETTINGS_JSON="$HOME/.claude/settings.json"
@@ -138,6 +182,7 @@
           ]
           ++ lib.optional cfg.agentShellDefault "(setq agent-shell-preferred-agent-config 'claude-code)"
           ++ lib.optional cfg.speak.enable "(setq azos/claude/speak-enabled t)"
+          ++ lib.optional cfg.ctrlEnterSubmit.enable "(setq azos/claude/ctrl-enter-submit t)"
           ++ lib.optional (!cfg.ide.sideWindow) "(setq claude-code-ide-use-side-window nil)"
           ++ [""]);
       })
