@@ -1249,6 +1249,948 @@ three words are left there instead of submitted."
       t)))
 #+end_src
 
+* Reviewing generated code
+
+=azos-review= (=suites/editor/claude/review=) writes review briefs: one org
+file per branch in the repository's git directory, a =* Round N= heading
+per review, each a tour of the change in that commit range (=[#A]= high
+risk to =[#C]= low), what to skip, what was guessed, questions a reviewer
+will ask, and a quiz. =M-o a v= picks a round and shows it on its magit
+diff, with each tour stop drawn above its line; =C-u M-o a v= (or picking
+"New round…") writes a new one in the background, through a menu of
+ranges: since the last round marked reviewed, not pushed yet, the whole
+branch, uncommitted only, or any range, optionally up to the working tree
+and organized around the PR's review comments. In a Claude Code session's
+buffer, =M-o a v= reviews the repository the session edited most, not the
+one it was started in (asking when it edited several), so it works right
+after a round of generation, submodules included. Repositories in
+=azos/review-ignored-repos= (by default the org-roam directory, where
+sessions save notes) don't count.
+
+In the diff, under =C-c r= (right after =n=, =p=, =d=, =u= or =U=, those
+five work again without the prefix):
+
+| Key | In a review diff                                                  |
+|-----+-------------------------------------------------------------------|
+| =n= | Next tour stop                                                    |
+| =p= | Previous tour stop                                                |
+| =d= | Mark the stop done (or not done) and go to the next              |
+| =u= | Next run of lines the agent didn't write                          |
+| =U= | Previous run of lines the agent didn't write                      |
+| =c= | Note a change for Claude to make, at point or on the region       |
+| =q= | Note a question for Claude, at point or on the region             |
+| =s= | Send unsent notes to this repository's Claude Code session        |
+| =a= | Ask a question about point or the region now (a headless Claude)  |
+| =o= | Open the brief at this stop                                       |
+| =m= | Mark the round reviewed: the next "since last" round starts here  |
+| =N= | Write a new round                                                 |
+| =g= | Re-read the brief and redraw                                      |
+| =h= | List these keys                                                   |
+
+Notes go under the round's =** Notes=, with the file, line and quoted
+diff lines. Sent notes ask the session to reply under each note in the
+brief and mark it DONE; replies and answers show on the diff with their
+note. Briefs are reverted from disk as they change, and in a brief =C-c r
+j= jumps from a stop or note to its place on the diff.
+
+Added lines that match no edit in the agent's transcripts (your own
+changes, or ones made through a shell command) get a mark in the left
+margin, with a dim label over each run; the brief lists them under
+=** Not written by the agent=.
+
+Nothing on the diff is buffer text, so magit's own keys (=RET= to visit,
+=TAB= to fold, staging) work as usual. The mode turns itself off when the
+magit buffer is reused for some other diff.
+
+#+begin_src emacs-lisp
+(require 'org)
+(require 'eieio)
+(require 'transient)
+(declare-function magit-diff-working-tree "magit-diff")
+(declare-function magit-diff-hunk-line "magit-diff")
+(declare-function magit-file-at-point "magit-git")
+(declare-function magit-map-sections "magit-section")
+(declare-function magit-current-section "magit-section")
+(declare-function magit-section-show "magit-section")
+(defvar magit-buffer-diff-range)
+(defvar magit-refresh-buffer-hook)
+
+(defgroup azos/review nil
+  "Review briefs of generated code on magit diffs."
+  :group 'tools)
+
+(defcustom azos/review-ignored-repos '(org-roam-directory)
+  "Repositories whose edits don't make a session's review go there.
+Each is a directory, or a variable holding one; anything inside it counts."
+  :type '(repeat (choice directory variable))
+  :group 'azos/review)
+
+(defface azos/review-high '((t :inherit error :weight bold))
+  "A high-risk ([#A]) tour stop."
+  :group 'azos/review)
+(defface azos/review-medium '((t :inherit warning :weight bold))
+  "A tour stop worth a read ([#B])."
+  :group 'azos/review)
+(defface azos/review-low '((t :inherit success :weight bold))
+  "A low-risk ([#C]) tour stop."
+  :group 'azos/review)
+(defface azos/review-note '((t :inherit font-lock-keyword-face :weight bold))
+  "A review note."
+  :group 'azos/review)
+(defface azos/review-done '((t :inherit shadow))
+  "A stop or note that is done."
+  :group 'azos/review)
+(defface azos/review-detail '((t :inherit shadow))
+  "The explanation under a stop or note."
+  :group 'azos/review)
+(defface azos/review-unwritten '((t :inherit warning))
+  "The margin mark on an added line the agent didn't write."
+  :group 'azos/review)
+(defface azos/review-unwritten-label '((t :inherit shadow :slant italic))
+  "The label over a run of lines the agent didn't write."
+  :group 'azos/review)
+
+(defvar-local azos/review--org nil "The brief this diff shows a round of.")
+(defvar-local azos/review--round nil "That round's number, a string.")
+(defvar-local azos/review--range nil "The diff range the round was shown with.")
+(defvar-local azos/review--items nil
+  "The round's stops and notes drawn here, in the brief's order: plists.")
+(defvar-local azos/review--at nil
+  "The tour stop last gone to, as an index into `azos/review--stops'.")
+(defvar-local azos/review--runs nil
+  "The round's runs of lines the agent didn't write, drawn here: plists.")
+
+;;;; The brief
+
+(defun azos/review--brief-file ()
+  "This branch's brief, which may not exist yet."
+  (with-temp-buffer
+    (unless (eq 0 (process-file "azos-review" nil t nil "file"))
+      (user-error "azos-review: %s" (string-trim (buffer-string))))
+    (string-trim (buffer-string))))
+
+(defun azos/review--brief-buffer (org)
+  "ORG's buffer, re-read if it changed on disk and wasn't edited here."
+  (let ((buffer (or (get-file-buffer org) (find-file-noselect org))))
+    (with-current-buffer buffer
+      (unless (or (verify-visited-file-modtime buffer) (buffer-modified-p))
+        (revert-buffer t t t)))
+    buffer))
+
+(defun azos/review--rounds (org)
+  "ORG's rounds, newest first, as plists of their properties."
+  (with-current-buffer (azos/review--brief-buffer org)
+    (org-with-wide-buffer
+     (goto-char (point-min))
+     (let (rounds)
+       (while (re-search-forward "^\\* Round \\([0-9]+\\):? *\\(.*\\)$" nil t)
+         (push (list :round (match-string-no-properties 1)
+                     :title (match-string-no-properties 2)
+                     :range (org-entry-get nil "RANGE")
+                     :base (org-entry-get nil "BASE")
+                     :head (org-entry-get nil "HEAD")
+                     :root (org-entry-get nil "ROOT")
+                     :worktree (org-entry-get nil "WORKTREE")
+                     :reviewed (org-entry-get nil "REVIEWED"))
+               rounds))
+       rounds))))
+
+(defmacro azos/review--in-round (org round &rest body)
+  "Run BODY in ORG's buffer, widened, at ROUND's heading; then save it.
+BODY can use `end', the end of the round."
+  (declare (indent 2))
+  (let ((org-var (make-symbol "org"))
+        (round-var (make-symbol "round")))
+    `(let ((,org-var ,org)
+           (,round-var ,round))
+       (with-current-buffer (azos/review--brief-buffer ,org-var)
+         (prog1
+             (org-with-wide-buffer
+              (goto-char (point-min))
+              (unless (re-search-forward (format "^\\* Round %s\\b" ,round-var) nil t)
+                (error "No round %s in %s" ,round-var ,org-var))
+              (beginning-of-line)
+              (let ((end (save-excursion (org-end-of-subtree t t))))
+                (ignore end)
+                ,@body))
+           (when (buffer-modified-p) (save-buffer)))))))
+
+(defun azos/review--wrap (text)
+  "TEXT filled for showing on the diff, as a list of lines."
+  (with-temp-buffer
+    (insert text)
+    (let ((fill-column 90))
+      (fill-region (point-min) (point-max)))
+    (split-string (buffer-string) "\n" t "[ \t]+")))
+
+(defun azos/review--entry-text ()
+  "The text of the entry at point: after its drawers, before the next heading."
+  (save-excursion
+    (org-end-of-meta-data t)
+    (buffer-substring-no-properties
+     (point) (save-excursion (outline-next-heading) (point)))))
+
+(defun azos/review--subtree-text ()
+  "The text of the subtree at point after its own entry, headings dropped."
+  (save-excursion
+    (let ((end (save-excursion (org-end-of-subtree t t))))
+      (outline-next-heading)
+      (if (>= (point) end) ""
+        (replace-regexp-in-string
+         "^\\*+ .*\n?" ""
+         (buffer-substring-no-properties (point) end))))))
+
+(defun azos/review--read-items (org round)
+  "ROUND's tour stops and notes in ORG, as plists, in brief order."
+  (azos/review--in-round org round
+    (let (items section)
+      (while (re-search-forward "^\\(\\*\\*\\*?\\) " end t)
+        (let ((level (length (match-string 1))))
+          (if (= level 2)
+              (setq section (org-get-heading t t t t))
+            (when-let* (((member section '("Tour" "Notes")))
+                        (file (org-entry-get nil "PATH")))
+              (let* ((stop (equal section "Tour"))
+                     (text (azos/review--entry-text))
+                     (priority (save-excursion
+                                 (beginning-of-line)
+                                 (and (re-search-forward "\\[#\\([A-C]\\)\\]"
+                                                         (line-end-position) t)
+                                      (match-string-no-properties 1)))))
+                (push (list :kind (if stop 'stop 'note)
+                            :title (org-get-heading t t t t)
+                            :todo (org-get-todo-state)
+                            :priority priority
+                            :file file
+                            :line (string-to-number (or (org-entry-get nil "LINE") "1"))
+                            :sent (org-entry-get nil "SENT")
+                            :quote (and (string-match
+                                         "#\\+begin_example\n\\(\\(?:.\\|\n\\)*?\\)\n?#\\+end_example"
+                                         text)
+                                        (match-string 1 text))
+                            :details
+                            (if stop
+                                (seq-take
+                                 (mapcan #'azos/review--wrap
+                                         (seq-remove (lambda (line)
+                                                       (string-match-p "\\`\\(Also:\\|[ \t]*\\'\\)" line))
+                                                     (split-string text "\n")))
+                                 12)
+                              (seq-take (azos/review--wrap (azos/review--subtree-text)) 8)))
+                      items))))))
+      (nreverse items))))
+
+(defun azos/review--read-runs (org round)
+  "ROUND's runs of lines the agent didn't write, in ORG, as plists."
+  (azos/review--in-round org round
+    (when (re-search-forward "^\\*\\* Not written by the agent[ \t]*$" end t)
+      (let ((section-end (save-excursion (org-end-of-subtree t t)))
+            runs)
+        (while (re-search-forward
+                "^- +\\([^ \t\n]+?\\):\\([0-9]+\\)\\(?:-\\([0-9]+\\)\\)?\\(?:[ \t]+—[ \t]+\\(.*\\)\\)?$"
+                section-end t)
+          (push (list :file (match-string-no-properties 1)
+                      :line (string-to-number (match-string 2))
+                      :last (string-to-number (or (match-string 3) (match-string 2)))
+                      :text (match-string-no-properties 4))
+                runs))
+        (nreverse runs)))))
+
+(defun azos/review--find-item (item end)
+  "Move to ITEM's heading, searching from point to END in the brief."
+  (let ((found nil))
+    (while (and (not found) (re-search-forward "^\\*\\*\\* " end t))
+      (setq found (and (equal (org-get-heading t t t t) (plist-get item :title))
+                       (equal (org-entry-get nil "PATH") (plist-get item :file)))))
+    (unless found
+      (error "Can't find \"%s\" in the brief" (plist-get item :title)))
+    (beginning-of-line)))
+
+(defmacro azos/review--at-item (item &rest body)
+  "Run BODY at ITEM's heading in this diff's brief, then save the brief."
+  (declare (indent 1))
+  `(let ((item ,item))
+     (azos/review--in-round azos/review--org azos/review--round
+       (azos/review--find-item item end)
+       ,@body)))
+
+(defun azos/review--add-note (org round heading props body)
+  "Add a note HEADING with PROPS and BODY under ROUND's Notes in ORG."
+  (azos/review--in-round org round
+    (if (re-search-forward "^\\*\\* Notes[ \t]*$" end t)
+        (org-end-of-subtree t t)
+      (goto-char end)
+      (unless (bolp) (insert "\n"))
+      (insert "** Notes\n"))
+    (unless (bolp) (insert "\n"))
+    (insert "*** " heading "\n:PROPERTIES:\n"
+            (mapconcat (pcase-lambda (`(,key . ,value)) (format ":%s: %s\n" key value))
+                       props "")
+            ":END:\n" body)
+    (unless (bolp) (insert "\n"))))
+
+;;;; Drawing on the diff
+
+(defun azos/review--file-section (file)
+  "FILE's section in this magit diff."
+  (let (found)
+    (magit-map-sections (lambda (section)
+                          (when (and (not found)
+                                     (eq (oref section type) 'file)
+                                     (equal (oref section value) file))
+                            (setq found section))))
+    found))
+
+(defun azos/review--locate (file line)
+  "Where FILE's LINE (new side) is in this diff: that line, else its
+closest hunk, else the file's heading; nil when FILE isn't in the diff."
+  (when-let* ((file-section (azos/review--file-section file)))
+    (let (best best-distance)
+      (dolist (hunk (oref file-section children))
+        (when-let* (((eq (oref hunk type) 'hunk))
+                    (range (oref hunk to-range)))
+          (let* ((start (car range))
+                 (last (+ start (max 1 (or (cadr range) 1)) -1))
+                 (distance (cond ((< line start) (- start line))
+                                 ((> line last) (- line last))
+                                 (t 0))))
+            (when (or (null best) (< distance best-distance))
+              (setq best hunk best-distance distance)))))
+      (cond ((null best) (oref file-section start))
+            ((> best-distance 0) (oref best start))
+            (t (save-excursion
+                 (goto-char (oref best content))
+                 (let ((n (car (oref best to-range))))
+                   (while (and (< (point) (oref best end))
+                               (or (eq (char-after) ?-) (< n line)))
+                     (unless (eq (char-after) ?-) (setq n (1+ n)))
+                     (forward-line))
+                   (point))))))))
+
+(defun azos/review--added-lines (file first last)
+  "Where the lines FILE's diff adds, numbered FIRST to LAST in the new
+version, start."
+  (when-let* ((file-section (azos/review--file-section file)))
+    (let (found)
+      (dolist (hunk (oref file-section children))
+        (when-let* (((eq (oref hunk type) 'hunk))
+                    (range (oref hunk to-range)))
+          (save-excursion
+            (goto-char (oref hunk content))
+            (let ((n (car range)))
+              (while (and (< (point) (oref hunk end)) (<= n last))
+                (pcase (char-after)
+                  ((or ?- ?\\) nil)
+                  (?+ (when (>= n first) (push (point) found))
+                      (setq n (1+ n)))
+                  (_ (setq n (1+ n))))
+                (forward-line))))))
+      (nreverse found))))
+
+(defun azos/review--label (item)
+  "The text drawn above ITEM on the diff."
+  (let* ((stop (eq (plist-get item :kind) 'stop))
+         (done (equal (plist-get item :todo) "DONE"))
+         (face (cond (done 'azos/review-done)
+                     ((not stop) 'azos/review-note)
+                     (t (pcase (plist-get item :priority)
+                          ("A" 'azos/review-high)
+                          ("B" 'azos/review-medium)
+                          (_ 'azos/review-low)))))
+         (title (concat (cond ((and done stop) "✓ ") (stop "▶ ") (t "✎ "))
+                        (if stop (format "[%s] " (or (plist-get item :priority) "?")) "")
+                        (plist-get item :title)
+                        (if (and (not stop) (plist-get item :sent) (not done))
+                            "  (sent)" ""))))
+    (concat (propertize title 'face face) "\n"
+            (mapconcat (lambda (line)
+                         (propertize (concat "    " line "\n") 'face 'azos/review-detail))
+                       (unless (and stop done) (plist-get item :details))
+                       ""))))
+
+(defconst azos/review--margin-mark
+  (propertize " " 'display `((margin left-margin)
+                             ,(propertize "▌" 'face 'azos/review-unwritten)))
+  "The mark on an added line the agent didn't write.")
+
+(defun azos/review--margin (width)
+  "Show a left margin WIDTH columns wide (nil for none) on this diff."
+  (setq-local left-margin-width (or width 0))
+  (dolist (window (get-buffer-window-list nil nil t))
+    (set-window-margins window width (cdr (window-margins window)))))
+
+(defun azos/review--clear ()
+  "Remove what review mode drew."
+  (remove-overlays (point-min) (point-max) 'azos/review t))
+
+(defun azos/review--teardown ()
+  "Remove what review mode drew, and its margin."
+  (azos/review--clear)
+  (azos/review--margin nil))
+
+(defun azos/review--draw-runs ()
+  "Mark the lines the agent didn't write, with a label over each run."
+  (let (placed)
+    (dolist (run (azos/review--read-runs azos/review--org azos/review--round))
+      (let ((first t))
+        (dolist (pos (azos/review--added-lines (plist-get run :file)
+                                               (plist-get run :line)
+                                               (plist-get run :last)))
+          (let ((overlay (make-overlay pos pos)))
+            (overlay-put overlay 'azos/review t)
+            ;; Drawn after any stop or note on the same line, so the mark
+            ;; lands on the diff line, not on their labels.
+            (overlay-put overlay 'priority 10)
+            (overlay-put overlay 'before-string
+                         (concat (if first
+                                     (propertize
+                                      (concat "✋ not from the agent"
+                                              (if-let* ((text (plist-get run :text)))
+                                                  (concat ": " text) "")
+                                              "\n")
+                                      'face 'azos/review-unwritten-label)
+                                   "")
+                                 azos/review--margin-mark))
+            (when first
+              (push (append run (list :overlay overlay)) placed)
+              (setq first nil))))))
+    (setq azos/review--runs (nreverse placed))
+    (azos/review--margin (and azos/review--runs 1))))
+
+(defun azos/review--draw ()
+  "Draw the round's stops and notes on this diff, from the brief."
+  (azos/review--clear)
+  (let (placed (missing 0))
+    (dolist (item (azos/review--read-items azos/review--org azos/review--round))
+      (if-let* ((pos (azos/review--locate (plist-get item :file) (plist-get item :line))))
+          (let ((overlay (make-overlay pos pos)))
+            (overlay-put overlay 'azos/review t)
+            (overlay-put overlay 'before-string (azos/review--label item))
+            (push (append item (list :overlay overlay)) placed))
+        (setq missing (1+ missing))))
+    (setq azos/review--items (nreverse placed))
+    (azos/review--draw-runs)
+    (when (> missing 0)
+      (message "%d stops or notes are on files not in this diff; see the brief" missing))
+    (force-mode-line-update)))
+
+(defun azos/review--refresh ()
+  "After magit refreshes the diff: redraw, or turn off for another diff."
+  (if (equal magit-buffer-diff-range azos/review--range)
+      (azos/review--draw)
+    (azos/review-mode -1)))
+
+(defun azos/review--stops ()
+  (seq-filter (lambda (item) (eq (plist-get item :kind) 'stop)) azos/review--items))
+
+(defun azos/review--unsent-p (item)
+  (and (eq (plist-get item :kind) 'note)
+       (equal (plist-get item :todo) "TODO")
+       (not (plist-get item :sent))))
+
+(defun azos/review--lighter ()
+  (let ((stops (azos/review--stops))
+        (unsent (seq-count #'azos/review--unsent-p azos/review--items)))
+    (format " Review[%d/%d%s%s]"
+            (seq-count (lambda (stop) (equal (plist-get stop :todo) "DONE")) stops)
+            (length stops)
+            (if (> unsent 0) (format " ✎%d" unsent) "")
+            (if azos/review--runs (format " ✋%d" (length azos/review--runs)) ""))))
+
+;;;; Commands on the diff
+
+(defvar azos/review-command-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "n" #'azos/review-next)
+    (define-key map "p" #'azos/review-previous)
+    (define-key map "d" #'azos/review-done)
+    (define-key map "u" #'azos/review-next-unwritten)
+    (define-key map "U" #'azos/review-previous-unwritten)
+    (define-key map "c" #'azos/review-change)
+    (define-key map "q" #'azos/review-question)
+    (define-key map "s" #'azos/review-send)
+    (define-key map "a" #'azos/review-ask)
+    (define-key map "o" #'azos/review-open-brief)
+    (define-key map "m" #'azos/review-mark-reviewed)
+    (define-key map "N" #'azos/review-new-round)
+    (define-key map "g" #'azos/review-redraw)
+    (define-key map "h" #'azos/review-help)
+    map)
+  "Review commands, under C-c r in a review diff.")
+
+(defvar azos/review-repeat-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (key '("n" "p" "d" "u" "U"))
+      (define-key map key (lookup-key azos/review-command-map key)))
+    map)
+  "Review keys that work again without C-c r right after one of them.
+Only moving and marking done: the rest share keys with magit (s, g, c).")
+
+(defvar azos/review-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c r") azos/review-command-map)
+    map))
+
+(define-minor-mode azos/review-mode
+  "A review brief's round drawn on a magit diff; see `azos/review'."
+  :lighter (:eval (azos/review--lighter))
+  :keymap azos/review-mode-map
+  (if azos/review-mode
+      (progn
+        (add-hook 'magit-refresh-buffer-hook #'azos/review--refresh nil t)
+        ;; magit re-runs the major mode when it reuses the buffer, which
+        ;; drops this mode but not its overlays or the window's margin.
+        (add-hook 'change-major-mode-hook #'azos/review--teardown nil t)
+        (azos/review--draw))
+    (remove-hook 'magit-refresh-buffer-hook #'azos/review--refresh t)
+    (azos/review--teardown)
+    (setq azos/review--items nil
+          azos/review--runs nil)))
+
+(defun azos/review--repeat ()
+  "Let the next move or done work without C-c r."
+  (set-transient-map azos/review-repeat-map))
+
+(defun azos/review--reveal ()
+  "Unfold the sections around point."
+  (let ((section (magit-current-section)))
+    (while section
+      (magit-section-show section)
+      (setq section (oref section parent)))))
+
+(defun azos/review--goto (item)
+  (goto-char (overlay-start (plist-get item :overlay)))
+  (azos/review--reveal)
+  (recenter 4))
+
+(defun azos/review--go-to-stop (index)
+  "Go to tour stop INDEX, in the tour's order (most important first)."
+  (let ((stops (azos/review--stops)))
+    (setq azos/review--at index)
+    (azos/review--goto (nth index stops))
+    (message "Stop %d of %d" (1+ index) (length stops))))
+
+(defun azos/review-next (&optional n)
+  "Go to the Nth next tour stop, in the tour's order, not the diff's."
+  (interactive "p")
+  (let ((index (+ (or azos/review--at -1) (or n 1))))
+    (if (and (>= index 0) (< index (length (azos/review--stops))))
+        (azos/review--go-to-stop index)
+      (message "No more stops %s" (if (> (or n 1) 0) "after this" "before this")))
+    (azos/review--repeat)))
+
+(defun azos/review-previous (&optional n)
+  "Go to the Nth previous tour stop."
+  (interactive "p")
+  (azos/review-next (- (or n 1))))
+
+(defun azos/review-next-unwritten (&optional n)
+  "Go to the Nth next run of lines the agent didn't write, in diff order."
+  (interactive "p")
+  (let* ((n (or n 1))
+         (starts (sort (mapcar (lambda (run) (overlay-start (plist-get run :overlay)))
+                               azos/review--runs)
+                       #'<))
+         (target (if (> n 0)
+                     (nth (1- n) (seq-filter (lambda (pos) (> pos (point))) starts))
+                   (nth (1- (- n)) (reverse (seq-filter (lambda (pos) (< pos (point)))
+                                                        starts))))))
+    (cond ((null starts) (message "The agent wrote every line here"))
+          (target
+           (goto-char target)
+           (azos/review--reveal)
+           (recenter 4)
+           (message "Not from the agent: %d of %d"
+                    (1+ (seq-position starts target)) (length starts)))
+          (t (message "No more %s" (if (> n 0) "after this" "before this"))))
+    (azos/review--repeat)))
+
+(defun azos/review-previous-unwritten (&optional n)
+  "Go to the Nth previous run of lines the agent didn't write."
+  (interactive "p")
+  (azos/review-next-unwritten (- (or n 1))))
+
+(defun azos/review--current (&optional kind)
+  "The last stop or note (or only KIND) at or before point, else the first."
+  (let ((items (sort (if kind
+                         (seq-filter (lambda (item) (eq (plist-get item :kind) kind))
+                                     azos/review--items)
+                       (copy-sequence azos/review--items))
+                     (lambda (a b)
+                       (< (overlay-start (plist-get a :overlay))
+                          (overlay-start (plist-get b :overlay)))))))
+    (or (car (last (seq-filter (lambda (item)
+                                 (<= (overlay-start (plist-get item :overlay)) (point)))
+                               items)))
+        (car items))))
+
+(defun azos/review-done ()
+  "Mark the stop at point done, or not done; go to the next one not done."
+  (interactive)
+  (let* ((stop (or (azos/review--current 'stop) (user-error "No tour stops")))
+         (index (seq-position (azos/review--stops) stop))
+         (org-log-done nil)
+         (org-todo-log-states nil))
+    (azos/review--at-item stop
+      (org-todo (if (equal (org-get-todo-state) "DONE") "TODO" "DONE")))
+    (azos/review--draw)
+    (let* ((stops (azos/review--stops))
+           (count (length stops))
+           (next (seq-find (lambda (i) (not (equal (plist-get (nth i stops) :todo) "DONE")))
+                           (mapcar (lambda (k) (% (+ index 1 k) count))
+                                   (number-sequence 0 (1- count))))))
+      (cond ((equal (plist-get stop :todo) "DONE")
+             (setq azos/review--at index))
+            (next (azos/review--go-to-stop next))
+            ((y-or-n-p "All stops done. Mark this round reviewed? ")
+             (azos/review-mark-reviewed))))
+    (azos/review--repeat)))
+
+(defun azos/review--here ()
+  "The file, new-side line and quoted diff lines at point (or the region)."
+  (let* ((section (magit-current-section))
+         (file (or (magit-file-at-point) (user-error "Not on a file or hunk")))
+         (line (and section (eq (oref section type) 'hunk)
+                    (magit-diff-hunk-line section nil)))
+         (text (if (use-region-p)
+                   (buffer-substring-no-properties (region-beginning) (region-end))
+                 (buffer-substring-no-properties (line-beginning-position)
+                                                 (line-end-position)))))
+    (list file (or line 1) (string-trim-right text))))
+
+(defun azos/review--example (text)
+  (format "#+begin_example\n%s\n#+end_example\n"
+          ;; Org's escape for lines that would end the block or be headings.
+          (replace-regexp-in-string "^\\([*#]\\)" ",\\1" text)))
+
+(defun azos/review--note (kind prompt)
+  (pcase-let ((`(,file ,line ,text) (azos/review--here)))
+    (let ((note (read-string prompt)))
+      (azos/review--add-note azos/review--org azos/review--round
+                             (format "TODO %s %s" kind note)
+                             `(("PATH" . ,file) ("LINE" . ,line))
+                             (azos/review--example text))
+      (deactivate-mark)
+      (azos/review--draw))))
+
+(defun azos/review-change ()
+  "Note a change for Claude to make, at point or on the region."
+  (interactive)
+  (azos/review--note "CHANGE" "Change: "))
+
+(defun azos/review-question ()
+  "Note a question for Claude, at point or on the region."
+  (interactive)
+  (azos/review--note "QUESTION" "Question: "))
+
+(defun azos/review--message (notes)
+  "The message asking a session to handle NOTES."
+  (concat
+   (format "Review notes on the change I'm reviewing. Its brief is round %s of %s.
+For each note: CHANGE means make that change; QUESTION means answer it, and
+don't change code for a question unless the answer shows a bug (then say
+so and ask). When done, in that brief under each note's heading, add a
+\"**** Reply\" heading with your answer or what you changed (as file:line),
+and mark the note DONE.\n"
+           azos/review--round azos/review--org)
+   (mapconcat (lambda (note)
+                (format "\n%s (%s:%d)\n%s\n"
+                        (plist-get note :title) (plist-get note :file)
+                        (plist-get note :line)
+                        (replace-regexp-in-string
+                         "^" "    > " (or (plist-get note :quote) ""))))
+              notes "")))
+
+(defun azos/review-send ()
+  "Send the unsent notes to this repository's Claude Code session."
+  (interactive)
+  (require 'claude-code-ide)
+  (let* ((notes (or (seq-filter #'azos/review--unsent-p azos/review--items)
+                    (user-error "No unsent notes")))
+         (session (azos/claude/--mru-session default-directory))
+         (buffer (and session (claude-code-ide-mcp-session-buffer session)))
+         (buffer (if (buffer-live-p buffer) buffer
+                   (azos/claude/--read-session "Send review notes to: ")))
+         (stamp (format-time-string "[%Y-%m-%d %a %H:%M]")))
+    (azos/claude/tell buffer (azos/review--message notes))
+    (dolist (note notes)
+      (azos/review--at-item note (org-entry-put nil "SENT" stamp)))
+    (azos/review--draw)
+    (message "Sent %d notes to %s" (length notes) (azos/claude/name buffer))))
+
+(defun azos/review--show-answer (question answer)
+  (with-current-buffer (get-buffer-create "*azos-review answer*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (propertize question 'face 'bold) "\n\n" answer "\n"))
+    (special-mode)
+    (goto-char (point-min))
+    (display-buffer (current-buffer)
+                    '(display-buffer-below-selected
+                      (window-height . fit-window-to-buffer)))))
+
+(defun azos/review-ask ()
+  "Ask a question about point or the region and get an answer now.
+A headless Claude answers, looking at the code and the brief; the
+question and answer are kept as a note."
+  (interactive)
+  (pcase-let ((`(,file ,line ,text) (azos/review--here))
+              (diff (current-buffer))
+              (org azos/review--org)
+              (round azos/review--round)
+              (out (generate-new-buffer " *azos-review ask*")))
+    (let ((question (read-string "Ask: ")))
+      (deactivate-mark)
+      (make-process
+       :name "azos-review-ask" :buffer out :noquery t
+       :command (list "azos-review" "ask" "--round" round "--file" file
+                      "--line" (number-to-string line) "--code" text question)
+       :sentinel
+       (lambda (process _event)
+         (when (memq (process-status process) '(exit signal))
+           (let ((answer (with-current-buffer out (string-trim (buffer-string)))))
+             (kill-buffer out)
+             (if (/= 0 (process-exit-status process))
+                 (message "azos-review ask failed: %s" answer)
+               (azos/review--add-note
+                org round (format "DONE QUESTION %s" question)
+                `(("PATH" . ,file) ("LINE" . ,line))
+                (concat (azos/review--example text) "**** Answer\n"
+                        (replace-regexp-in-string "^\\*" ",*" answer) "\n"))
+               (when (buffer-live-p diff)
+                 (with-current-buffer diff
+                   (when azos/review-mode (azos/review--draw))))
+               (azos/review--show-answer question answer))))))
+      (message "Asking Claude…"))))
+
+(defun azos/review-open-brief ()
+  "Show the brief, at the stop or note at point."
+  (interactive)
+  (let ((item (azos/review--current))
+        (org azos/review--org)
+        (round azos/review--round))
+    (pop-to-buffer (azos/review--brief-buffer org))
+    (widen)
+    (goto-char (point-min))
+    (re-search-forward (format "^\\* Round %s\\b" round))
+    (beginning-of-line)
+    (when item
+      (azos/review--find-item item (save-excursion (org-end-of-subtree t t))))
+    (org-fold-show-context)
+    (org-fold-show-entry)
+    (recenter 2)))
+
+(defun azos/review-mark-reviewed ()
+  "Mark this round reviewed; the next \"since last\" round starts after it."
+  (interactive)
+  (azos/review--in-round azos/review--org azos/review--round
+    (org-entry-put nil "REVIEWED" "t"))
+  (message "Round %s marked reviewed" azos/review--round))
+
+(defun azos/review-redraw ()
+  "Re-read the brief and redraw."
+  (interactive)
+  (azos/review--draw))
+
+(defun azos/review-help ()
+  "List the review keys."
+  (interactive)
+  (describe-keymap 'azos/review-command-map))
+
+;;;; Showing and writing rounds
+
+(defun azos/review--show (org round)
+  "Show ROUND of ORG on its magit diff."
+  (require 'magit)
+  (let* ((info (or (seq-find (lambda (r) (equal (plist-get r :round) round))
+                             (azos/review--rounds org))
+                   (error "No round %s in %s" round org)))
+         (root (plist-get info :root))
+         (default-directory (if (and root (file-directory-p root))
+                                (file-name-as-directory root)
+                              default-directory))
+         (buffer (if (plist-get info :worktree)
+                     (magit-diff-working-tree (plist-get info :base))
+                   (magit-diff-range (format "%s..%s" (plist-get info :base)
+                                             (plist-get info :head))))))
+    (with-current-buffer buffer
+      (setq azos/review--org org
+            azos/review--round round
+            azos/review--range magit-buffer-diff-range)
+      (azos/review-mode 1)
+      (goto-char (point-min))
+      (when (azos/review--stops)
+        (azos/review--go-to-stop 0)))
+    buffer))
+
+(defvar azos/review--new-directory nil
+  "The repository the new-round menu writes a round for: its suffixes run
+after the command that opened it has returned.")
+
+(defun azos/review--new-in (directory)
+  "Open the new-round menu for DIRECTORY's repository."
+  (setq azos/review--new-directory directory)
+  (azos/review-new))
+
+(defun azos/review-new-round ()
+  "Write a new round of this repository's review brief."
+  (interactive)
+  (azos/review--new-in default-directory))
+
+(defun azos/review--generate (range args)
+  "Write a new round for RANGE (nil: automatic) with azos-review ARGS."
+  (let ((dir (or azos/review--new-directory default-directory))
+        (buffer (get-buffer-create "*azos-review brief*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t)) (erase-buffer))
+      (setq default-directory dir))
+    (make-process
+     :name "azos-review-brief" :buffer buffer :noquery t
+     :command `("azos-review" "brief" ,@(and range (list range)) ,@args)
+     :sentinel
+     (lambda (process _event)
+       (when (memq (process-status process) '(exit signal))
+         (if (/= 0 (process-exit-status process))
+             (progn (display-buffer buffer)
+                    (message "azos-review: writing the brief failed"))
+           (let* ((org (car (last (split-string
+                                   (with-current-buffer buffer (buffer-string))
+                                   "\n" t))))
+                  (round (plist-get (car (azos/review--rounds org)) :round)))
+             (message "Review brief ready: round %s. M-o a v shows it." round))))))
+    (message "Writing the brief in the background; see *azos-review brief*")))
+
+(defun azos/review--read-range ()
+  (let ((range (read-string "Range (A..B, A...B or a revision): ")))
+    (when (string-empty-p range) (user-error "No range"))
+    range))
+
+(transient-define-prefix azos/review-new ()
+  "Write a new round of this branch's review brief."
+  ["Options"
+   ("-w" "Up to the working tree (with uncommitted changes)" "--worktree")
+   ("-f" "Around the PR's review comments" "--fixes")
+   ("-m" "Model" "--model=" :choices ("opus" "sonnet" "haiku"))]
+  ["Range"
+   ("a" "Automatic" (lambda () (interactive)
+                      (azos/review--generate nil (transient-args 'azos/review-new))))
+   ("l" "Since the last reviewed round" (lambda () (interactive)
+                                          (azos/review--generate "since-last" (transient-args 'azos/review-new))))
+   ("p" "Not pushed yet" (lambda () (interactive)
+                           (azos/review--generate "pushed" (transient-args 'azos/review-new))))
+   ("b" "The whole branch" (lambda () (interactive)
+                             (azos/review--generate "branch" (transient-args 'azos/review-new))))
+   ("u" "Uncommitted only" (lambda () (interactive)
+                             (azos/review--generate "wip" (transient-args 'azos/review-new))))
+   ("r" "Other range…" (lambda () (interactive)
+                         (azos/review--generate (azos/review--read-range)
+                                                (transient-args 'azos/review-new))))])
+
+(defun azos/review--session-transcript ()
+  "The transcript of the Claude Code session in this buffer, if it is one."
+  (when (boundp 'azos/claude/--buffers)
+    (catch 'found
+      (maphash (lambda (port buffer)
+                 (when (eq buffer (current-buffer))
+                   (throw 'found (alist-get 'transcript_path
+                                            (azos/claude/--hook-data port)))))
+               azos/claude/--buffers)
+      nil)))
+
+(defun azos/review--ignored-p (repo)
+  "Whether REPO is in or under one of `azos/review-ignored-repos'."
+  (seq-some (lambda (entry)
+              (when-let* ((dir (if (symbolp entry)
+                                   (and (boundp entry) (symbol-value entry))
+                                 entry)))
+                (string-prefix-p (file-name-as-directory (file-truename dir))
+                                 (file-name-as-directory (file-truename repo)))))
+            azos/review-ignored-repos))
+
+(defun azos/review--directory ()
+  "Where to review: in a Claude Code session, the repository it edited
+most (asking when it edited several); elsewhere, here."
+  (let* ((transcript (azos/review--session-transcript))
+         (repos (and transcript (file-exists-p transcript)
+                     (with-temp-buffer
+                       (and (eq 0 (process-file "azos-review" nil t nil "repos" transcript))
+                            (seq-remove #'azos/review--ignored-p
+                                        (split-string (buffer-string) "\n" t)))))))
+    (file-name-as-directory
+     (cond ((null repos) default-directory)
+           ((null (cdr repos)) (car repos))
+           (t (completing-read "Review the session's changes in: "
+                               repos nil t nil nil (car repos)))))))
+
+(defun azos/review (&optional new)
+  "Review generated code: show a round of this branch's brief on its diff.
+With prefix argument NEW, or when there is no brief yet, write a new round.
+In a Claude Code session, the branch is that of the repository the session
+edited most."
+  (interactive "P")
+  (let* ((default-directory (azos/review--directory))
+         (org (azos/review--brief-file))
+         (rounds (and (file-exists-p org) (azos/review--rounds org))))
+    (if (or new (null rounds))
+        (azos/review--new-in default-directory)
+      (let* ((choices (mapcar (lambda (r)
+                                (cons (format "Round %s: %s (%s%s)"
+                                              (plist-get r :round) (plist-get r :title)
+                                              (plist-get r :range)
+                                              (if (plist-get r :reviewed) ", reviewed" ""))
+                                      r))
+                              rounds))
+             (choice (completing-read "Review: "
+                                      (append (mapcar #'car choices) '("New round…"))
+                                      nil t nil nil (caar choices))))
+        (if (equal choice "New round…")
+            (azos/review--new-in default-directory)
+          (azos/review--show org (plist-get (cdr (assoc choice choices)) :round)))))))
+
+(define-key azos/llm-keymap (kbd "v") #'azos/review)
+
+;;;; In the brief
+
+(defun azos/review-jump ()
+  "Show the stop or note at point on its round's diff."
+  (interactive)
+  (let* ((org (buffer-file-name))
+         (round (save-excursion
+                  (org-with-wide-buffer
+                   (while (and (org-up-heading-safe) (> (org-current-level) 1)))
+                   (unless (looking-at "^\\* Round \\([0-9]+\\)")
+                     (user-error "Not in a round"))
+                   (match-string-no-properties 1))))
+         (title (save-excursion
+                  (org-back-to-heading t)
+                  (while (and (> (org-current-level) 3) (org-up-heading-safe)))
+                  (and (= (org-current-level) 3) (org-get-heading t t t t)))))
+    (with-current-buffer (azos/review--show org round)
+      (when-let* ((item (and title
+                             (seq-find (lambda (item) (equal (plist-get item :title) title))
+                                       azos/review--items))))
+        (azos/review--goto item)))))
+
+(defvar azos/review-brief-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c r j") #'azos/review-jump)
+    map))
+
+(define-minor-mode azos/review-brief-mode
+  "A review brief: reverted as it changes on disk; C-c r j shows a stop
+on the diff."
+  :keymap azos/review-brief-mode-map
+  (when azos/review-brief-mode
+    (auto-revert-mode 1)))
+
+(defun azos/review--maybe-brief-mode ()
+  (when (and buffer-file-name
+             (string-match-p "/azos-review/[^/]+\\.org\\'" buffer-file-name))
+    (azos/review-brief-mode 1)))
+
+(add-hook 'org-mode-hook #'azos/review--maybe-brief-mode)
+#+end_src
+
 * Provide
 
 #+begin_src emacs-lisp
