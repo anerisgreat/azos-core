@@ -948,6 +948,14 @@ Set from Nix (azos.exwm.background.fpsByProfile).")
   "FPS while on AC power whatever the profile, or nil to follow the profile.
 Set from Nix (azos.exwm.background.acFps).")
 
+(defvar azos/exwm/bg-battery-fps nil
+  "FPS on battery when no profile entry applies (no power-profiles-daemon).
+Set from Nix (azos.exwm.background.batteryFps).")
+
+(defvar azos/exwm/bg-default-fps nil
+  "FPS when nothing else applies: the renderer's starting rate.
+Set from Nix (azos.exwm.background.fps).")
+
 (defvar azos/exwm/bg--process nil)
 (defvar azos/exwm/bg--shown nil
   "Non-nil while Emacs frames let the background show through.")
@@ -1009,8 +1017,10 @@ Set from Nix (azos.exwm.background.acFps).")
 (defun azos/exwm/bg--fps ()
   "Frame rate for the current power state, or nil for the renderer's default.
 On AC power that is `azos/exwm/bg-ac-fps'; otherwise the active
-power-profiles-daemon profile's entry in `azos/exwm/bg-fps-by-profile'.
-Without UPower, the machine counts as on AC."
+power-profiles-daemon profile's entry in `azos/exwm/bg-fps-by-profile';
+otherwise, on battery, `azos/exwm/bg-battery-fps'; otherwise
+`azos/exwm/bg-default-fps', so going from AC to battery never keeps the
+AC rate. Without UPower, the machine counts as on AC."
   (let ((on-battery (azos/exwm/bg--system-property
                      "org.freedesktop.UPower" "/org/freedesktop/UPower"
                      "org.freedesktop.UPower" "OnBattery"))
@@ -1018,7 +1028,9 @@ Without UPower, the machine counts as on AC."
                   "net.hadess.PowerProfiles" "/net/hadess/PowerProfiles"
                   "net.hadess.PowerProfiles" "ActiveProfile")))
     (or (and azos/exwm/bg-ac-fps (not on-battery) azos/exwm/bg-ac-fps)
-        (cdr (assoc profile azos/exwm/bg-fps-by-profile)))))
+        (cdr (assoc profile azos/exwm/bg-fps-by-profile))
+        (and on-battery azos/exwm/bg-battery-fps)
+        azos/exwm/bg-default-fps)))
 
 (defun azos/exwm/bg--apply-fps (&rest _)
   "Tell the renderer the frame rate for the current power state."
